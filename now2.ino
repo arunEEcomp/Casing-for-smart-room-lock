@@ -1,33 +1,32 @@
 /*
-LabSync Main ESP32 Client v3.28 -- monitored Wi-Fi recovery and responsive fingerprint
+LabSync Main ESP32 Client v3.30 -- consolidated reliability update
 
 Hardware/polarity unchanged:
 Door relay: GPIO26, active LOW. Fan relay: GPIO27, active HIGH.
 Button: GPIO25, INPUT_PULLUP, pressed LOW.
 
-Fan is inhibited during boot, active fingerprint/admin/enrollment flows,
-camera wake/streaming, face uploads, door energization, and background
-fingerprint recovery. Existing runs pause and resume.
-WiFi reconnect is non-blocking and does not repeatedly inhibit cooling.
-All requests, including the 15-minute schedule, obey the shared inhibit.
-Cooling starts after all inhibits clear and 5 seconds of quiet; door
-cooling waits at least 5 seconds after its relay turns OFF.
-Fan runtime remains 3 minutes; periodic interval remains 15 minutes.
-300 ms after stopping a running fan is allowed before waking heavy loads.
-This is configurable timing, not measured electrical recovery.
+Fan operates on its own timer: 5 minutes ON, 10 minutes OFF, starting
+immediately after boot completes. No fingerprint, Wi-Fi, door, camera,
+enrollment, or HTTP event changes that timer. Relay stays OFF during boot.
+Door button remains inhibited until boot completes, independently of fan.
+Fan-task failure leaves only the fan OFF; the terminal continues operating.
+Concurrent operation requires adequate supply capacity and noise protection.
 
-Boot holds both relays OFF in software; button must be released after boot
-before a physical press can unlock. Pre-setup/reset relay glitches require
-appropriate hardware input bias; firmware cannot guarantee their absence.
-Online camera standby is acknowledged before cooling resumes. During a WiFi
-outage, local preview is stopped and local cooling may resume even though
-remote standby cannot be confirmed; STOP is retried when WiFi returns.
-This follows the requested offline fan operation; remote power is not measured.
+All fingerprint logins (user and admin) require backend face verification.
+Successful face registration alone never unlocks; lift and rescan fingerprint
+for a new verification session. Existing remote unlock and exit button remain.
 
-Preview stays running during face HTTP requests. Each attempt has a four-second
+Preview stays running during face HTTP requests. Each attempt has a two-second
 live alignment countdown and uses a newly received JPEG after the countdown.
-Fingerprint light uses steady Aura ON when supported, with basic-LED fallback.
-Backend heartbeat messages are retained; they are unrelated to the sensor light.
+Fingerprint light is commanded steady ON once, with basic-LED fallback.
+No periodic LED refresh after acknowledgement; reassert after workflows/recovery.
+Backend heartbeat is independent. Finger scanning pauses during face workflows;
+the illumination stays ON. Idle app-command HTTP polling runs in the network worker.
+v3.30: single cloud HTTP/TLS owner, explicit transport/user lookup results, bounded
+lookup retry, SNTP confirmation with three servers, heartbeat backoff, three fresh
+fingerprint searches, diagnostic timestamps, fixed CPU commissioning frequency.
+The Wi-Fi modem sleep configuration is unchanged by default; a separate opt-in
+test is available. Camera firmware and backend endpoints are unchanged.
 
 UI/power update notes:
 - v3.19: removed decorative header/footer fills, dividers, cards and accent bars.
@@ -51,13 +50,14 @@ UI/power update notes:
   have been removed. Initialize the fingerprint reader without waiting for Wi-Fi;
   draw the splash before enabling the backlight; return to scanning while the door worker
   completes its 5-second pulse; recover after repeated fingerprint UART errors;
-  limit idle heartbeat/command HTTP waits so they do not stall sensor polling.
+  limit idle heartbeat/command HTTP waits.
+- v3.29: core auto-reconnect only; HTTP command polling moved off the fingerprint loop.
 - Home date/time: IST (UTC +05:30), minute redraws, pending until NTP is valid.
 - Hollow 4..1 glyphs modify boundary pixels only; live camera pixels remain inside.
 - v3.20: the embedded wallpaper-frame transition is removed. Screen changes now use a smooth
   backlight fade (180 ms out, new screen drawn while dark, 180 ms in). Tune UI_FADE_OUT_MS /
   UI_FADE_IN_MS. Needs the backlight PWM; if it is unavailable the screen just switches.
-- Current-board standby: 80 MHz CPU, backlight dim after 10 s.
+- Current-board standby: fixed CPU, backlight dim after 10 s.
   No deep/light sleep, unsupported sdkconfig options or extra build files are used.
   Fingerprint light/scanning, fan schedules, door button and server polling remain.
 - Actual TFT appearance, power/current and connected hardware need device testing.
@@ -86,6 +86,7 @@ UI/power update notes:
 #include <freertos/task.h>
 #include "mbedtls/md.h"
 #include "esp_random.h"
+#include "esp_system.h"
 #include "driver/gpio.h"
 #include "esp_heap_caps.h"
 #include <time.h>
@@ -94,6 +95,18 @@ UI/power update notes:
 #include <new>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
+enum BackendState { BACKEND_RESPONSE, BACKEND_OFFLINE, BACKEND_TIME_PENDING,
+                    BACKEND_BUSY, BACKEND_NOT_READY, BACKEND_TRANSPORT_ERROR };
+struct BackendReply {
+  BackendState state = BACKEND_NOT_READY;
+  int status = 0;
+  unsigned long elapsedMs = 0;
+  uint32_t retryAfterMs = 0;
+  String body;
+};
+enum UserLookupState { LOOKUP_FOUND, LOOKUP_NOT_FOUND, LOOKUP_OFFLINE,
+                       LOOKUP_TIME_PENDING, LOOKUP_BUSY, LOOKUP_TRANSPORT_ERROR,
+                       LOOKUP_AUTH_REJECTED, LOOKUP_SERVER_BUSY, LOOKUP_INVALID_REPLY, LOOKUP_EXPIRED };
 struct FaceBox { int x; int y; int w; int h; bool valid; };
 struct FaceReply {
   bool completed = false;
@@ -108,9 +121,11 @@ struct FaceReply {
 enum FaceRequestMode { FACE_REQUEST_NONE, FACE_REQUEST_VERIFY, FACE_REQUEST_ENROLL };
 struct FaceResult;
 struct FaceJob;
+struct LocalFaceFrame;
 struct UploadEndpoint { String host; uint16_t port = 0; bool secure = false; };
 class MjpegParser;
 class MultipartBodyStream;
+uint32_t parseRetryAfterMs(String value);
 void monitorWiFi();
 void updateWiFiIndicator(bool force = false);
 void keepFingerprintLightOn(bool force = false);
@@ -120,21 +135,21 @@ void uiSetActivePower();
 extern std::atomic<bool> previewActive;
 extern std::atomic<bool> faceRequestBusy;
 enum UiScreen { UI_SCREEN_NONE, UI_SCREEN_BOOT, UI_SCREEN_HOME, UI_SCREEN_PRINT,
-                UI_SCREEN_FACE, UI_SCREEN_RESULT, UI_SCREEN_ADMIN, UI_SCREEN_SYSTEM };
+                UI_SCREEN_FACE, UI_SCREEN_RESULT, UI_SCREEN_SYSTEM };
 enum UiStage { UI_STAGE_NONE, UI_STAGE_PRINT, UI_STAGE_FACE, UI_STAGE_ACCESS };
 
 // ============================================================
 // WiFi / lab configuration
 // ============================================================
-const char *WIFI_SSID = "Arun";
-const char *WIFI_PASSWORD = "4064097a";
-const char *DEFAULT_SERVER_URL = "xyz";
+#include "labsync_secrets.h"
+
+const char *DEFAULT_SERVER_URL = "https://labsync-460952407297.asia-south1.run.app";
 String activeServerUrl = DEFAULT_SERVER_URL;
 const char *CAMERA_MDNS_NAME = "esp32cam";
 const char *CAMERA_IP_FALLBACK = "esp32cam";
 const char *ROOM_ID = "ROOM-001";
 const char *DEVICE_ID = "test-esp32-01";
-const char *DEVICE_SECRET = "test-device-secret";
+
 
 unsigned long long epochMs() {
   struct timeval now = {};
@@ -143,16 +158,27 @@ unsigned long long epochMs() {
          static_cast<unsigned long long>(now.tv_usec) / 1000ULL;
 }
 
+constexpr uint32_t NTP_RECONFIGURE_MS = 120000;
+std::atomic<uint32_t> lastNtpRequestAt{0};
+std::atomic<bool> ntpReadyLogged{false};
+
 void ensureDeviceTimeSync() {
-  static bool configured = false;
-  static uint32_t lastRequestAt = 0;
+  if (WiFi.status() != WL_CONNECTED) return;
   const uint32_t now = millis();
-  if (WiFi.status() != WL_CONNECTED || epochMs() != 0) return;
-  if (!configured || now - lastRequestAt >= 15000) {
-    configTime(0, 0, "pool.ntp.org", "time.google.com");
-    configured = true;
-    lastRequestAt = now;
-    Serial.println("[AUTH] NTP sync requested; authenticated requests wait for valid time");
+  if (epochMs() != 0) {
+    if (!ntpReadyLogged.exchange(true)) {
+      Serial.printf("[AUTH] Time ready at uptime=%lu ms\n", (unsigned long)now);
+    }
+    return;
+  }
+  ntpReadyLogged.store(false);
+  uint32_t previous = lastNtpRequestAt.load();
+  // SNTP handles its own retries. Reconfigure only after an extended invalid-clock window.
+  if ((previous == 0 || now - previous >= NTP_RECONFIGURE_MS) &&
+      lastNtpRequestAt.compare_exchange_strong(previous, now ? now : 1)) {
+    configTime(0, 0, "pool.ntp.org", "time.google.com", "time.cloudflare.com");
+    Serial.printf("[AUTH] SNTP %s at uptime=%lu ms; awaiting valid time\n",
+                  previous ? "reconfigure" : "start", (unsigned long)now);
   }
 }
 
@@ -218,13 +244,11 @@ constexpr bool FAN_RELAY_ACTIVE_HIGH = true;
 constexpr int FAN_RELAY_ON_LEVEL  = FAN_RELAY_ACTIVE_HIGH ? HIGH : LOW;
 constexpr int FAN_RELAY_OFF_LEVEL = FAN_RELAY_ACTIVE_HIGH ? LOW  : HIGH;
 
-constexpr uint32_t FAN_RUN_MS = 3UL * 60UL * 1000UL;
+constexpr uint32_t FAN_RUN_MS = 5UL * 60UL * 1000UL;
 constexpr uint32_t FAN_INTERVAL_MS = 15UL * 60UL * 1000UL;
 constexpr uint32_t FAN_TASK_POLL_MS = 50;
+constexpr uint32_t FAN_STATUS_LOG_MS = 60000;
 
-// Quiet time begins again when the last critical activity/door operation ends.
-constexpr uint32_t FAN_DEFER_MS = 5000;
-constexpr uint32_t FAN_POWER_SETTLE_MS = 300;
 constexpr uint32_t CAMERA_STANDBY_RETRY_MS = 5000;
 
 constexpr uint32_t PIN_REFRESH_MS = 500;
@@ -238,25 +262,35 @@ static_assert(FAN_RUN_MS < FAN_INTERVAL_MS, "Fan run must be shorter than interv
 // TIMING
 // ============================================================
 // Preserve the original response window plus alignment time for up to 8 attempts.
-constexpr uint32_t FACE_ALIGNMENT_MS = 4000;
+constexpr uint32_t FACE_ALIGNMENT_MS = 2000;
 constexpr uint32_t FACE_FRAME_FRESH_MS = 1000;
 constexpr uint32_t CAPTURE_RESULT_SHOW_MS = 1200;
-constexpr uint32_t LIVE_VIEW_TIME_MS = 35000 + 8 * FACE_ALIGNMENT_MS;
-constexpr uint32_t FACE_REQUEST_INTERVAL_MS = 2000;
+constexpr uint32_t LIVE_VIEW_TIME_MS = 67000; // preserve original total verification window
+constexpr uint32_t FACE_REQUEST_INTERVAL_MS = 700;
 constexpr uint32_t ENROLL_MAX_TIME_MS = 90000;
 constexpr uint32_t ENROLL_NO_PROGRESS_MS = 45000;
 constexpr uint32_t FACE_UPLOAD_TIMEOUT_MS = 30000;
 constexpr uint32_t COMMAND_POLL_INTERVAL_MS = 3000;
 constexpr uint32_t HEARTBEAT_INTERVAL_MS = 30000;
+constexpr uint32_t HEARTBEAT_RETRY_MIN_MS = 5000;
+constexpr uint32_t HEARTBEAT_RETRY_MAX_MS = 30000;
+constexpr int BACKEND_CONNECT_MS = 4000;
+constexpr int BACKEND_READ_MS = 5000;
+constexpr uint32_t BACKEND_FOREGROUND_LOCK_MS = 2000;
+constexpr uint32_t FACE_BACKEND_LOCK_MS = 3500;
+constexpr uint32_t LOOKUP_WINDOW_MS = 12000;
+constexpr uint8_t LOOKUP_MAX_REQUESTS = 2;
+constexpr uint32_t LOOKUP_RETRY_PAUSE_MS = 400;
+constexpr uint32_t FP_SEARCH_WINDOW_MS = 3500;
+constexpr uint8_t FP_SEARCH_MAX_ATTEMPTS = 3;
 constexpr uint32_t FP_RETRY_INTERVAL_MS = 2000;
-constexpr uint32_t FP_LED_REFRESH_INTERVAL_MS = 3000;
+constexpr uint32_t FP_RECOVERY_BACKOFF_MS = 15000;
 constexpr uint32_t FP_ENROLL_WAIT_MS = 30000;
 constexpr uint32_t FP_LIFT_WAIT_MS = 10000;
 constexpr uint8_t FP_ENROLL_PLACEMENTS = 6;
 const unsigned long STATUS_INTERVAL_MS = 5000;
-const unsigned long RETRY_INTERVAL_MS  = 15000;
 constexpr uint32_t IDLE_ANIMATION_INTERVAL_MS = 700;
-constexpr uint32_t FP_LED_RETRY_INTERVAL_MS = 500;
+constexpr uint32_t FP_LED_RETRY_INTERVAL_MS = 3000;
 
 // Start small to leave heap for HTTPS; grow only when a larger JPEG arrives.
 constexpr size_t JPEG_BUFFER_PRIMARY_BYTES = 8192;
@@ -284,13 +318,16 @@ constexpr uint16_t UI_CORAL = 0xF30B;
 constexpr uint16_t UI_TEXT = 0xEF7D;
 constexpr uint16_t UI_MUTED = 0x8C71;
 constexpr uint16_t UI_SUCCESS = 0x5E91;
-constexpr uint32_t UI_IDLE_CPU_MHZ = 80;
+// Change only one power-related variable during initial commissioning.
+constexpr uint32_t FIXED_CPU_MHZ = 160;
+// Opt-in A/B test after confirming adequate power. Default preserves Wi-Fi power-save policy.
+constexpr bool DISABLE_WIFI_MODEM_SLEEP_FOR_TEST = false;
 constexpr uint32_t UI_IDLE_DIM_AFTER_MS = 10000;
 constexpr uint8_t UI_ACTIVE_BRIGHTNESS = 255;
 constexpr uint8_t UI_IDLE_BRIGHTNESS = 64;
 constexpr uint32_t UI_IDLE_LOOP_YIELD_MS = 5;
 // Only existing ESP32 Arduino 3.x APIs are used. No custom sdkconfig/build needed.
-// Standby uses 80 MHz CPU + PWM dimming, not deep/light sleep.
+// Standby uses fixed CPU frequency + PWM dimming, not deep/light sleep.
 bool uiPowerReady = false, uiIdlePowerApplied = false;
 bool uiBacklightPwm = false;
 uint32_t uiActiveCpuMhz = 240, uiStandbySince = 0;
@@ -308,14 +345,14 @@ HardwareSerial fpSerial(2);
 Adafruit_Fingerprint finger(static_cast<Stream *>(&fpSerial));
 
 enum SystemState { STATE_IDLE, STATE_ACTIVE };
-SystemState systemState = STATE_ACTIVE;
+std::atomic<SystemState> systemState{STATE_ACTIVE};
 
 uint8_t *jpegBuffer = nullptr;
 size_t jpegBufferCapacity = 0;
 String cameraBaseUrl = "";
 bool fingerprintReady = false;
 bool cameraStreaming = false;
-bool cameraStandbyPending = false;
+std::atomic<bool> cameraStandbyPending{false};
 bool tftReady = false;
 bool wifiFooterVisible = false;
 uint16_t wifiHeaderBackground = COLOR_BG;
@@ -331,18 +368,31 @@ String uiHeaderLabel = "LABSYNC";
 String uiStatusLine1, uiStatusLine2;
 uint16_t uiStatusColor = UI_MUTED;
 unsigned long lastStatusTime = 0;
-unsigned long lastRetryTime = 0;
 bool wasConnected = false;
 bool wifiMonitorStarted = false; // Setup calls WiFi.begin before the shared delay helper monitors it.
+std::atomic<uint32_t> wifiLastDisconnectAt{0};
+std::atomic<uint32_t> wifiOutageStartedAt{0};
+std::atomic<uint32_t> wifiOutageCount{0};
+std::atomic<bool> wifiOutageActive{false};
 uint32_t jpegFetchedAt = 0;
-uint8_t fingerprintLedMode = 0; // 0 unknown, 1 Aura, 2 basic LED; failures are retried
+bool fingerprintPausedForFace = false;
+bool fingerprintRecoveryBackoff = false;
+bool fingerMustLift = false;
+uint8_t fingerprintLedMode = 0; // 0 unknown, 1 Aura, 2 basic LED
+bool fingerprintLedOnConfirmed = false;
 uint32_t lastFingerprintLedAt = 0;
 int cameraLastHttpCode = 0;
 String cameraLastResponse = "";
 bool mdnsStarted = false;
 
 unsigned long lastHeartbeat = 0;
+uint32_t heartbeatNextAt = 0;
+bool heartbeatScheduled = false;
+uint8_t heartbeatFailureCount = 0;
 unsigned long lastCommandPoll = 0;
+uint32_t commandPollDelayMs = COMMAND_POLL_INTERVAL_MS;
+bool commandPollScheduled = false;
+uint8_t commandPollFailures = 0;
 unsigned long lastFingerprintRetry = 0;
 uint8_t fingerprintCommErrors = 0;
 
@@ -352,151 +402,41 @@ int8_t idleDX = 5, idleDY = 4;
 int16_t previousIdleX = -1, previousIdleY = -1;
 
 // ============================================================
-// COOLING FAN CONTROL -- one controller, shared by every power-sensitive path
+// COOLING FAN CONTROL -- time-based only; no other subsystem owns its relay
 // ============================================================
 TaskHandle_t coolingFanTaskHandle = nullptr;
-portMUX_TYPE fanControlMux = portMUX_INITIALIZER_UNLOCKED;
-
-constexpr uint32_t FAN_HOLD_BOOT       = 1U << 0;
-constexpr uint32_t FAN_HOLD_ACTIVITY   = 1U << 1;
-constexpr uint32_t FAN_HOLD_CAMERA     = 1U << 2;
-constexpr uint32_t FAN_HOLD_DOOR       = 1U << 3;
-constexpr uint32_t FAN_HOLD_FACE_HTTP  = 1U << 4;
-constexpr uint32_t FAN_HOLD_BACKGROUND = 1U << 5;
-
-uint32_t fanHoldReasons = FAN_HOLD_BOOT;
-bool coolingFanOn = false;
-bool coolingRequested = false;
-uint32_t coolingRemainingMs = 0;
-uint32_t fanAccountedAt = 0;
-uint32_t fanQuietStartedAt = 0;
-uint32_t fanQuietDurationMs = FAN_DEFER_MS;
-bool fanHasStopped = false;
-uint32_t fanStoppedAt = 0;
-
-// All *Locked helpers require fanControlMux. No delays/network/logs inside it.
-void accountFanRuntimeLocked(uint32_t now) {
-  if (coolingFanOn) {
-    const uint32_t elapsed = now - fanAccountedAt;
-    coolingRemainingMs = elapsed >= coolingRemainingMs ? 0 : coolingRemainingMs - elapsed;
-  }
-  fanAccountedAt = now;
-}
-
-void stopCoolingFanLocked(uint32_t now) {
-  if (coolingFanOn) {
-    digitalWrite(FAN_RELAY_PIN, FAN_RELAY_OFF_LEVEL);
-    coolingFanOn = false;
-    fanHasStopped = true;
-    fanStoppedAt = now;
-  }
-}
-
-void extendFanQuietLocked(uint32_t now, uint32_t delayMs) {
-  const uint32_t elapsed = now - fanQuietStartedAt;
-  const uint32_t remaining = elapsed >= fanQuietDurationMs ? 0 : fanQuietDurationMs - elapsed;
-  fanQuietStartedAt = now;
-  fanQuietDurationMs = remaining > delayMs ? remaining : delayMs;
-}
-
-bool coolingFanHeld(uint32_t reasons) {
-  portENTER_CRITICAL(&fanControlMux);
-  const bool held = (fanHoldReasons & reasons) != 0;
-  portEXIT_CRITICAL(&fanControlMux);
-  return held;
-}
-
-void holdCoolingFan(uint32_t reason) {
-  portENTER_CRITICAL(&fanControlMux);
-  const uint32_t now = millis();
-  accountFanRuntimeLocked(now);
-  fanHoldReasons |= reason;
-  stopCoolingFanLocked(now); // Synchronous OFF; worker cannot undo it.
-  portEXIT_CRITICAL(&fanControlMux);
-}
-
-void releaseCoolingFan(uint32_t reason) {
-  portENTER_CRITICAL(&fanControlMux);
-  const uint32_t now = millis();
-  if ((fanHoldReasons & reason) != 0) {
-    fanHoldReasons &= ~reason;
-    extendFanQuietLocked(now, FAN_DEFER_MS);
-  }
-  portEXIT_CRITICAL(&fanControlMux);
-}
-
-// This is a configurable settling allowance, not a measured supply recovery time.
-void waitForFanPowerSettle() {
-  uint32_t remaining = 0;
-  portENTER_CRITICAL(&fanControlMux);
-  if (fanHasStopped) {
-    const uint32_t elapsed = millis() - fanStoppedAt;
-    if (elapsed < FAN_POWER_SETTLE_MS) remaining = FAN_POWER_SETTLE_MS - elapsed;
-  }
-  portEXIT_CRITICAL(&fanControlMux);
-  if (remaining) delay(remaining);
-}
-
-void scheduleCoolingFan(uint32_t delayMs) {
-  portENTER_CRITICAL(&fanControlMux);
-  const uint32_t now = millis();
-  accountFanRuntimeLocked(now);
-  coolingRequested = true;
-  extendFanQuietLocked(now, delayMs);
-  // Do not keep an existing fan run ON when an event requests deferred cooling.
-  stopCoolingFanLocked(now);
-  portEXIT_CRITICAL(&fanControlMux);
-  if (coolingFanTaskHandle) xTaskNotifyGive(coolingFanTaskHandle);
-}
-
-void requestCoolingFan() { scheduleCoolingFan(FAN_DEFER_MS); }
-
-// Called by the worker; periodic requests use the exact same hold/quiet checks.
-void serviceCoolingFan(bool periodicRequest) {
-  portENTER_CRITICAL(&fanControlMux);
-  const uint32_t now = millis();
-  accountFanRuntimeLocked(now);
-  if (periodicRequest) coolingRequested = true;
-  const bool quiet = static_cast<uint32_t>(now - fanQuietStartedAt) >= fanQuietDurationMs;
-  if (fanHoldReasons != 0 || !quiet) {
-    stopCoolingFanLocked(now);
-  } else {
-    if (coolingRequested) {
-      coolingRequested = false;
-      coolingRemainingMs = FAN_RUN_MS;
-    }
-    if (coolingRemainingMs > 0) {
-      if (!coolingFanOn) {
-        digitalWrite(FAN_RELAY_PIN, FAN_RELAY_ON_LEVEL);
-        coolingFanOn = true;
-      }
-    } else {
-      stopCoolingFanLocked(now);
-    }
-  }
-  portEXIT_CRITICAL(&fanControlMux);
-}
+std::atomic<bool> bootComplete{false};
 
 void coolingFanWorker(void *parameter) {
   (void)parameter;
-  uint32_t lastPeriodicAt = millis();
-  bool lastReportedOn = false;
+  bool coolingFanOn = false;
+  bool timerStarted = false;
+  uint32_t cycleStartedAt = 0;
+  uint32_t lastStatusAt = 0;
   for (;;) {
-    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(FAN_TASK_POLL_MS));
+    vTaskDelay(pdMS_TO_TICKS(FAN_TASK_POLL_MS));
+    if (!bootComplete.load()) continue;
     const uint32_t now = millis();
-    const uint32_t elapsed = now - lastPeriodicAt;
-    const bool periodicRequest = elapsed >= FAN_INTERVAL_MS;
-    if (periodicRequest) {
-      lastPeriodicAt += (elapsed / FAN_INTERVAL_MS) * FAN_INTERVAL_MS;
-      if (RELAY_DEBUG) Serial.println("[FAN] 15-min request queued; power checks apply");
+    if (!timerStarted) {
+      timerStarted = true;
+      cycleStartedAt = now; // first ON as soon as boot completes
     }
-    serviceCoolingFan(periodicRequest);
-    portENTER_CRITICAL(&fanControlMux);
-    const bool on = coolingFanOn;
-    portEXIT_CRITICAL(&fanControlMux);
-    if (RELAY_DEBUG && on != lastReportedOn) {
-      Serial.println(on ? "[FAN] ON: system quiet" : "[FAN] OFF: paused or completed");
-      lastReportedOn = on;
+    const uint32_t elapsed = now - cycleStartedAt;
+    if (elapsed >= FAN_INTERVAL_MS)
+      cycleStartedAt += (elapsed / FAN_INTERVAL_MS) * FAN_INTERVAL_MS;
+    const uint32_t phase = now - cycleStartedAt;
+    const bool shouldRun = phase < FAN_RUN_MS;
+    const bool changed = shouldRun != coolingFanOn;
+    if (changed) {
+      digitalWrite(FAN_RELAY_PIN, shouldRun ? FAN_RELAY_ON_LEVEL : FAN_RELAY_OFF_LEVEL);
+      coolingFanOn = shouldRun;
+    }
+    if (changed || now - lastStatusAt >= FAN_STATUS_LOG_MS) {
+      lastStatusAt = now;
+      const uint32_t remaining = (shouldRun ? FAN_RUN_MS : FAN_INTERVAL_MS) - phase;
+      Serial.printf("[FAN] %s remaining=%lu s uptime=%lu ms\n",
+                    shouldRun ? "ON" : "OFF",
+                    (unsigned long)((remaining + 999UL) / 1000UL), (unsigned long)now);
     }
   }
 }
@@ -511,9 +451,8 @@ bool initCoolingFan() {
     Serial.println("ERROR: Cooling fan task creation failed; fan remains OFF.");
     return false;
   }
-  Serial.printf("[FAN] GPIO %d, %s, 3 min runtime / 15 min cycle, %lu ms quiet gap\n",
-                FAN_RELAY_PIN, FAN_RELAY_ACTIVE_HIGH ? "active-HIGH" : "active-LOW",
-                (unsigned long)FAN_DEFER_MS);
+  Serial.printf("[FAN] GPIO %d, %s; independent 5 min ON / 10 min OFF\n",
+                FAN_RELAY_PIN, FAN_RELAY_ACTIVE_HIGH ? "active-HIGH" : "active-LOW");
   return true;
 }
 
@@ -559,7 +498,7 @@ void doorControlWorker(void *parameter) {
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(DOOR_TASK_POLL_MS)) > 0;
     const uint32_t now = millis();
     const bool physicalPressed = digitalRead(DOOR_BUTTON_PIN) == DOOR_BUTTON_PRESSED_LEVEL;
-    if (coolingFanHeld(FAN_HOLD_BOOT)) {
+    if (!bootComplete.load()) {
       buttonArmed = false;
       lastRawPressed = buttonPressed = false;
       rawChangedAt = now;
@@ -579,9 +518,7 @@ void doorControlWorker(void *parameter) {
       if (buttonPressed) {
         buttonUnlockActive = true;
         buttonUnlockStartedAt = now;
-        // Deferred fan trigger (does not pull in fan while door relay opens).
-        scheduleCoolingFan(FAN_DEFER_MS);
-        if (RELAY_DEBUG) Serial.println("[BTN] Pressed -> 5 s unlock (fan deferred)");
+        if (RELAY_DEBUG) Serial.println("[BTN] Pressed -> 5 s unlock");
       } else if (RELAY_DEBUG) {
         Serial.println("[BTN] Released");
       }
@@ -590,9 +527,7 @@ void doorControlWorker(void *parameter) {
     if (newAccessGrant) {
       accessGranted = true;
       accessGrantedAt = now;
-      // Deferred fan trigger.
-      scheduleCoolingFan(FAN_DEFER_MS);
-      if (RELAY_DEBUG) Serial.println("[DOOR] Access grant (fan deferred)");
+      if (RELAY_DEBUG) Serial.println("[DOOR] Access grant");
     }
 
     if (buttonUnlockActive &&
@@ -608,19 +543,9 @@ void doorControlWorker(void *parameter) {
     const bool shouldUnlock = buttonUnlockRequest || accessGranted;
 
     if (shouldUnlock != unlocked) {
-      if (shouldUnlock) {
-        holdCoolingFan(FAN_HOLD_DOOR);
-        const uint32_t settlingAt = millis();
-        waitForFanPowerSettle();
-        const uint32_t waited = millis() - settlingAt;
-        // Preserve the full 5-second door pulse after any settling allowance.
-        if (buttonUnlockActive) buttonUnlockStartedAt += waited;
-        if (accessGranted) accessGrantedAt += waited;
-      }
       digitalWrite(RELAY_PIN, shouldUnlock ? DOOR_RELAY_ON_LEVEL : DOOR_RELAY_OFF_LEVEL);
       unlocked = shouldUnlock;
       publishDoorRelayState(unlocked);
-      if (!unlocked) releaseCoolingFan(FAN_HOLD_DOOR);
       if (RELAY_DEBUG) {
         Serial.printf("[DOOR] %s (btn=%d grant=%d)\n",
                       unlocked ? "UNLOCK" : "LOCK",
@@ -807,14 +732,11 @@ void uiInitBacklight() {
 void uiInitStandbyPower() {
   uiActiveCpuMhz = getCpuFrequencyMhz();
   uiPowerReady = true;
-  Serial.printf("[POWER] Active CPU=%u MHz; standby CPU=%u MHz; no firmware rebuild required\n",
-                uiActiveCpuMhz, min(uiActiveCpuMhz, UI_IDLE_CPU_MHZ));
+  Serial.printf("[POWER] Fixed CPU=%u MHz; standby dims TFT only\n", uiActiveCpuMhz);
 }
 
 void uiSetActivePower() {
   if (!uiPowerReady) return;
-  if (getCpuFrequencyMhz() != uiActiveCpuMhz && !setCpuFrequencyMhz(uiActiveCpuMhz))
-    Serial.println("[POWER] Active CPU frequency request failed");
   if (uiBacklightPwm) ledcWrite(TFT_LED, UI_ACTIVE_BRIGHTNESS);
   uiBrightness = UI_ACTIVE_BRIGHTNESS;
   uiIdlePowerApplied = false;
@@ -863,12 +785,9 @@ void serviceStandbyPower() {
   if (!uiPowerReady) return;
   const uint32_t now = millis();
   const bool idleAllowed = systemState == STATE_IDLE && !cameraStreaming &&
-      !previewActive.load() && !faceRequestBusy.load() && !coolingFanHeld(FAN_HOLD_BOOT);
+      !previewActive.load() && !faceRequestBusy.load() && bootComplete.load();
   if (idleAllowed != uiIdlePowerApplied) {
     if (idleAllowed) {
-      const uint32_t desired = min(uiActiveCpuMhz, UI_IDLE_CPU_MHZ);
-      if (getCpuFrequencyMhz() != desired && !setCpuFrequencyMhz(desired))
-        Serial.println("[POWER] Standby CPU frequency request failed");
       uiStandbySince = now;
       uiIdlePowerApplied = true;
       Serial.printf("[POWER] Standby: CPU=%u MHz; fingerprint/fan/button remain active\n", getCpuFrequencyMhz());
@@ -924,7 +843,17 @@ void uiTextCentered(const String &text, int16_t baseline, const GFXfont *font,
 }
 
 // Wi-Fi link state: 2 connected, 0 disconnected.
-int uiWiFiState() { return WiFi.status() == WL_CONNECTED ? 2 : 0; }
+int uiWiFiState() {
+  // UI only: tolerate brief link transitions; network authorization still checks actual Wi-Fi.
+  static bool shownConnected = false, waiting = false;
+  static uint32_t disconnectedAt = 0;
+  if (WiFi.status() == WL_CONNECTED) { shownConnected = true; waiting = false; }
+  else if (shownConnected) {
+    if (!waiting) { waiting = true; disconnectedAt = millis(); }
+    else if (millis() - disconnectedAt >= 1500) { shownConnected = false; waiting = false; }
+  }
+  return shownConnected ? 2 : 0;
+}
 uint16_t uiWiFiColor(int state) { return state == 2 ? UI_SUCCESS : UI_CORAL; }
 
 // Open Wi-Fi arcs with a colour-coded dot. No surrounding panel or outline.
@@ -1082,7 +1011,7 @@ void uiBackdrop(const String &section, uint16_t accent) {
   uiVideoFrameAt = 0;
   uiStatusLine1 = ""; uiStatusLine2 = "";
   uiHeader("LABSYNC");
-  if (uiScreen == UI_SCREEN_HOME || uiScreen == UI_SCREEN_BOOT || uiScreen == UI_SCREEN_ADMIN)
+  if (uiScreen == UI_SCREEN_HOME || uiScreen == UI_SCREEN_BOOT)
     uiSmallText(section, 6, 30, UI_MUTED, tft.width() - 12);
 }
 
@@ -1104,12 +1033,6 @@ void uiIdleScreen() {
   uiSmallText("STANDBY", 6, 290, UI_MUTED, 100);
   updateWiFiIndicator(true);
   uiFadeInIfPending();
-}
-
-void uiAdminCard(int16_t y, const String &title, const String &gesture, uint16_t accent) {
-  // Plain text only: no card, no accent bar, no arrow.
-  uiTextFit(title, 18, y + 14, &FreeSerifBold9pt7b, accent, tft.width() - 36);
-  uiSmallText(gesture, 18, y + 22, UI_MUTED, tft.width() - 36);
 }
 
 // Wi-Fi icon: green connected, red disconnected.
@@ -1178,41 +1101,46 @@ void monitorWiFi() {
     Serial.println();
   }
 
-  // Additional retry if the connection has not recovered.
-  if (!connected && now - lastRetryTime >= RETRY_INTERVAL_MS) {
-    lastRetryTime = now;
-    Serial.println("Retrying Wi-Fi connection...");
-    WiFi.reconnect();
-  }
+  if (connected) ensureDeviceTimeSync();
+  // Automatic reconnect is owned by the Wi-Fi core; never restart an association here.
   updateWiFiIndicator();
 }
 
 void keepFingerprintLightOn(bool force) {
-  if (!fingerprintReady) return;
+  if (!fingerprintReady || fingerprintPausedForFace) return;
+  if (!force && (fingerprintLedOnConfirmed || systemState != STATE_IDLE)) return;
   const uint32_t now = millis();
-  // Reassert ON periodically: some modules extinguish the LED after a scan.
-  // Limit the rate so that a module which restarts its LED pattern does not
-  // visibly restart it on every idle-loop iteration.
-  const uint32_t interval = fingerprintLedMode == 0 ? FP_LED_RETRY_INTERVAL_MS
-                                                    : FP_LED_REFRESH_INTERVAL_MS;
-  if (!force && now - lastFingerprintLedAt < interval) return;
+  if (!force && now - lastFingerprintLedAt < FP_LED_RETRY_INTERVAL_MS) return;
   lastFingerprintLedAt = now;
-  // The 4-argument API is required for Aura rings; the 1-argument
-  // overload sends the older basic LED command, not the Aura command.
+  fingerprintLedOnConfirmed = false;
   if (fingerprintLedMode != 2) {
     if (finger.LEDcontrol(FINGERPRINT_LED_ON, 0, FINGERPRINT_LED_BLUE, 0) == FINGERPRINT_OK) {
       fingerprintLedMode = 1;
+      fingerprintLedOnConfirmed = true;
       return;
     }
-    if (fingerprintLedMode == 1) return; // transient UART fault: retry next interval
+    if (fingerprintLedMode == 1) return; // retry the known supported protocol on failure
   }
-  if (finger.LEDcontrol(true) == FINGERPRINT_OK) fingerprintLedMode = 2;
-  else {
-    fingerprintLedMode = 0; // Retry both protocols after a transient failure.
-    Serial.println("[FP-LED] No LED acknowledgement; will retry while scanning continues");
+  if (finger.LEDcontrol(true) == FINGERPRINT_OK) {
+    fingerprintLedMode = 2;
+    fingerprintLedOnConfirmed = true;
+  } else {
+    fingerprintLedMode = 0;
+    Serial.println("[FP-LED] No LED acknowledgement; retrying after transport recovery");
   }
 }
 
+class FaceFingerprintPause {
+public:
+  FaceFingerprintPause() {
+    // Keep the illumination ON, but do not scan or send UART commands during face capture.
+    fingerprintPausedForFace = true;
+  }
+  ~FaceFingerprintPause() {
+    fingerprintPausedForFace = false;
+    // The LED was never switched off. Idle entry may reassert ON after the workflow.
+  }
+};
 void uiDelay(uint32_t milliseconds) {
   const uint32_t started = millis();
   do {
@@ -1284,13 +1212,10 @@ void enterIdleMode() {
   Serial.println(WiFi.status() == WL_CONNECTED ? "WiFi        : CONNECTED" : "WiFi        : DISCONNECTED");
   Serial.println(cameraStandbyPending ? "Camera      : REMOTE STANDBY PENDING" : "Camera      : STANDBY");
   Serial.println("==============================");
-  releaseCoolingFan(FAN_HOLD_ACTIVITY | FAN_HOLD_BOOT);
   serviceStandbyPower();
 }
 
 void wakeToActive(const String &reason) {
-  holdCoolingFan(FAN_HOLD_ACTIVITY);
-  waitForFanPowerSettle();
   systemState = STATE_ACTIVE;
   uiSetActivePower();
   tftShowFullScreen("ACTIVE", reason, COLOR_CYAN);
@@ -1317,6 +1242,7 @@ bool verifyFingerprintSensor() {
   fingerprintReady = true;
   fingerprintCommErrors = 0;
   fingerprintLedMode = 0;
+  fingerprintLedOnConfirmed = false;
   keepFingerprintLightOn(true);
   return true;
 }
@@ -1341,18 +1267,16 @@ void initFingerprint() {
 void retryFingerprintIfNeeded() {
   if (fingerprintReady) return;
   unsigned long now = millis();
-  if (now - lastFingerprintRetry < FP_RETRY_INTERVAL_MS) return;
+  if (now - lastFingerprintRetry < (fingerprintRecoveryBackoff ? FP_RECOVERY_BACKOFF_MS : FP_RETRY_INTERVAL_MS)) return;
   lastFingerprintRetry = now;
-  holdCoolingFan(FAN_HOLD_BACKGROUND);
-  waitForFanPowerSettle();
   fpSerial.end();
   fpSerial.begin(FP_BAUD, SERIAL_8N1, FINGERPRINT_RX, FINGERPRINT_TX);
   if (verifyFingerprintSensor()) {
     fingerprintReady = true;
+    fingerprintRecoveryBackoff = false;
     Serial.println("Fingerprint recovered");
     if (systemState == STATE_IDLE) uiIdleScreen();
-  }
-  releaseCoolingFan(FAN_HOLD_BACKGROUND);
+  } else fingerprintRecoveryBackoff = true;
 }
 
 // ============================================================
@@ -1486,13 +1410,19 @@ bool resolveCamera(const String &excludedBaseUrl = "") {
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <strings.h>
+#include <vector>
 #include <ctype.h>
 
 void recordOversizedPreviewFrame(size_t bytes);
 
+struct LocalFaceFrame {
+  int count = -1, x = 0, y = 0, w = 0, h = 0;
+  unsigned score = 0; uint32_t ageMs = 0; bool metadataSeen = false;
+};
 class MjpegParser {
 public:
-  typedef void (*FrameCallback)(const uint8_t *, size_t, void *);
+  typedef void (*FrameCallback)(const uint8_t *, size_t, const LocalFaceFrame &, void *);
   typedef uint8_t *(*GrowCallback)(size_t, size_t &, void *);
   MjpegParser(uint8_t *buffer, size_t capacity, FrameCallback callback, void *context,
               GrowCallback grow = nullptr)
@@ -1507,7 +1437,7 @@ public:
   }
   void reset() {
     state_ = BOUNDARY; lineLength_ = 0; overflow_ = false;
-    expected_ = received_ = 0; contentLengthSeen_ = false; headerCount_ = 0;
+    expected_ = received_ = 0; contentLengthSeen_ = false; headerCount_ = 0; face_ = LocalFaceFrame{};
   }
   void feed(const uint8_t *data, size_t size) {
     for (size_t i = 0; i < size; ++i) {
@@ -1519,7 +1449,7 @@ public:
           if (expected_ <= capacity_ && expected_ >= 4 && buffer_[0] == 0xFF &&
               buffer_[1] == 0xD8 && buffer_[expected_ - 2] == 0xFF &&
               buffer_[expected_ - 1] == 0xD9 && callback_)
-            callback_(buffer_, expected_, context_);
+            callback_(buffer_, expected_, face_, context_);
           reset();
         }
         continue;
@@ -1546,12 +1476,13 @@ private:
   size_t lineLength_ = 0, expected_ = 0, received_ = 0;
   bool overflow_ = false, contentLengthSeen_ = false;
   unsigned headerCount_ = 0;
+  LocalFaceFrame face_;
   State state_ = BOUNDARY;
   void processLine() {
     if (overflow_) { state_ = BOUNDARY; return; }
     if (strcmp(line_, boundary_) == 0) {
       state_ = HEADERS; expected_ = received_ = 0;
-      contentLengthSeen_ = false; headerCount_ = 0;
+      contentLengthSeen_ = false; headerCount_ = 0; face_ = LocalFaceFrame{};
       return;
     }
     if (state_ != HEADERS) return;
@@ -1565,6 +1496,17 @@ private:
       return;
     }
     if (++headerCount_ > 16) { state_ = BOUNDARY; return; }
+    if (strncasecmp(line_, "X-Lab-Face:", 11) == 0) {
+      LocalFaceFrame f; unsigned long age = 0; char extra = 0;
+      if (sscanf(line_ + 11, "%d,%d,%d,%d,%d,%u,%lu %c",
+                 &f.count, &f.x, &f.y, &f.w, &f.h, &f.score, &age, &extra) == 7 &&
+          f.count >= -2 && f.count <= 10 && f.score <= 100 && age <= 3000 &&
+          (f.count != 1 || (f.x >= 0 && f.x < 320 && f.y >= 0 && f.y < 240 &&
+                            f.w > 0 && f.h > 0 && f.w <= 320-f.x && f.h <= 240-f.y))) {
+        f.ageMs = static_cast<uint32_t>(age); f.metadataSeen = true; face_ = f;
+      }
+      return;
+    }
     const char *name = "content-length:";
     size_t i = 0;
     while (name[i] && line_[i] && tolower(static_cast<unsigned char>(line_[i])) == name[i]) ++i;
@@ -1592,6 +1534,7 @@ std::atomic<bool> previewActive{false};
 std::atomic<uint32_t> previewReceived{0};
 std::atomic<uint32_t> previewOversized{0};
 uint32_t previewLatestAt = 0;
+LocalFaceFrame previewLatestFace, jpegLocalFace;
 uint8_t *previewReceiveBuffer = nullptr;
 uint8_t *previewLatestBuffer = nullptr;
 size_t previewReceiveCapacity = 0, previewLatestCapacity = 0, previewLatestLength = 0;
@@ -1602,7 +1545,7 @@ String previewLastMainTarget;
 uint32_t previewDrawn = 0, previewLastStats = 0;
 uint32_t previewLastReceivedStats = 0, previewLastDrawnStats = 0;
 
-void publishPreviewFrame(const uint8_t *data, size_t length, void *context);
+void publishPreviewFrame(const uint8_t *data, size_t length, const LocalFaceFrame &face, void *context);
 void previewWorker(void *parameter);
 bool startMjpegPreview();
 bool stopMjpegPreview();
@@ -1667,10 +1610,13 @@ void recordOversizedPreviewFrame(size_t bytes) {
                   static_cast<unsigned>(bytes), static_cast<unsigned>(JPEG_FRAME_MAX_BYTES), ESP.getFreeHeap());
 }
 
-void publishPreviewFrame(const uint8_t *data, size_t length, void *context) {
+void publishPreviewFrame(const uint8_t *data, size_t length, const LocalFaceFrame &face, void *context) {
   (void)context;
   if (!previewRequested.load() || length > JPEG_FRAME_MAX_BYTES) return;
   if (xSemaphoreTake(previewMutex, pdMS_TO_TICKS(20)) != pdTRUE) return;
+  // Preserve a just-detected JPEG until consumed, but never stall preview indefinitely.
+  if (face.count < 0 && previewLatestFace.count >= 0 && previewSequence != previewConsumedSequence &&
+      millis() - previewLatestAt < 350) { xSemaphoreGive(previewMutex); return; }
   if (!growFrameMemory(previewLatestBuffer, previewLatestCapacity, length)) {
     xSemaphoreGive(previewMutex);
     recordOversizedPreviewFrame(length);
@@ -1679,7 +1625,7 @@ void publishPreviewFrame(const uint8_t *data, size_t length, void *context) {
   previewLatestAllocated.store(previewLatestCapacity);
   memcpy(previewLatestBuffer, data, length);
   previewLatestLength = length;
-  previewLatestAt = millis();
+  previewLatestAt = millis(); previewLatestFace = face;
   ++previewSequence;
   xSemaphoreGive(previewMutex);
   previewReceived.fetch_add(1);
@@ -1788,6 +1734,7 @@ bool startMjpegPreview() {
   previewTarget = cameraBaseUrl;
   previewLastMainTarget = cameraBaseUrl;
   previewLatestLength = 0;
+  previewLatestFace = LocalFaceFrame{}; jpegLocalFace = LocalFaceFrame{};
   previewConsumedSequence = previewSequence;
   previewRequested.store(true);
   xSemaphoreGive(previewMutex);
@@ -1813,7 +1760,7 @@ bool stopMjpegPreview() {
     return false;
   }
   xSemaphoreTake(previewMutex, portMAX_DELAY);
-  if (previewTarget.length()) cameraBaseUrl = previewTarget;
+  // cameraBaseUrl remains owned by the foreground discovery/wake path.
   previewLatestLength = 0;
   xSemaphoreGive(previewMutex);
   return true;
@@ -1848,7 +1795,7 @@ size_t fetchJpegFrame() {
     if (growFrameMemory(jpegBuffer, jpegBufferCapacity, previewLatestLength)) {
       length = previewLatestLength;
       memcpy(jpegBuffer, previewLatestBuffer, length);
-      jpegFetchedAt = previewLatestAt;
+      jpegFetchedAt = previewLatestAt; jpegLocalFace = previewLatestFace;
       previewConsumedSequence = previewSequence;
     }
   }
@@ -1918,9 +1865,27 @@ bool sendCameraCmd(const char *path) {
   return true;
 }
 
+SemaphoreHandle_t cameraLifecycleMutex = nullptr;
+TaskHandle_t cameraShutdownTask = nullptr;
+std::atomic<bool> cameraStopRequested{false};
+
+String cameraStopTarget;
+class CameraLifecycleGuard {
+  bool held_;
+public:
+  explicit CameraLifecycleGuard(uint32_t timeout) : held_(cameraLifecycleMutex &&
+      xSemaphoreTake(cameraLifecycleMutex, pdMS_TO_TICKS(timeout)) == pdTRUE) {}
+  ~CameraLifecycleGuard() { if (held_) xSemaphoreGive(cameraLifecycleMutex); }
+  bool held() const { return held_; }
+};
 bool startCamera() {
-  holdCoolingFan(FAN_HOLD_CAMERA);
-  waitForFanPowerSettle();
+  if (!cameraShutdownTask) return false;
+  CameraLifecycleGuard life(1800);
+  if (!life.held()) { Serial.println("[CAMERA] Shutdown still pending; retry"); return false; }
+  // The previous receiver must exit before reusing its buffers.
+  if (previewActive.load() && !stopMjpegPreview()) return false;
+  cameraStopRequested.store(false);
+
   cameraStandbyPending = true;
   Serial.println("Waking ESP32-CAM camera...");
   cameraStreaming = false;
@@ -1932,6 +1897,7 @@ bool startCamera() {
   for (int candidate = 0; candidate < 2; candidate++) {
     if (cameraBaseUrl.length() == 0 && !resolveCamera(rejectedBaseUrl)) break;
     const String attemptedBaseUrl = cameraBaseUrl;
+    cameraStopTarget = attemptedBaseUrl;
     for (int attempt = 0; attempt < 2; attempt++) {
       if (sendCameraCmd("/start") && sendCameraCmd("/status")) {
         cameraStreaming = true;
@@ -1962,33 +1928,55 @@ bool startCamera() {
   return false;
 }
 
-uint32_t lastCameraStandbyAttemptAt = 0;
-
+// Asynchronous camera stop keeps fingerprint polling and idle UI responsive.
 void stopCamera() {
-  if (!cameraStreaming && !cameraStandbyPending && !coolingFanHeld(FAN_HOLD_CAMERA)) return;
-  lastCameraStandbyAttemptAt = millis();
-  const bool receiverStopped = stopMjpegPreview();
-  if (receiverStopped) releaseMjpegBuffers(); // Only after the preview session ends.
-  const bool online = WiFi.status() == WL_CONNECTED;
-  const bool remoteStopped = online && sendCameraCmd("/stop");
+  if (!cameraStreaming && !cameraStandbyPending.load()) return;
   cameraStreaming = false;
-  cameraStandbyPending = !remoteStopped;
-  if (receiverStopped && (remoteStopped || !online)) {
-    releaseCoolingFan(FAN_HOLD_CAMERA);
-    Serial.println(remoteStopped ? "[CAMERA] Standby confirmed" :
-        "[CAMERA] Offline: local preview stopped; fan allowed; remote STOP pending");
+  previewRequested.store(false);
+  if (previewTask) xTaskNotifyGive(previewTask);
+  CameraLifecycleGuard life(0);
+  if (life.held() && cameraBaseUrl.length()) cameraStopTarget = cameraBaseUrl;
+  cameraStopRequested.store(true);
+  if (cameraShutdownTask) xTaskNotifyGive(cameraShutdownTask);
+}
+bool sendStopToSnapshot(const String &target) {
+  if (WiFi.status() != WL_CONNECTED || !target.length()) return false;
+  NetworkClient client; HTTPClient http;
+  http.setConnectTimeout(1200); http.setTimeout(1800); http.useHTTP10(true); http.setReuse(false);
+  if (!http.begin(client, target + "/stop")) return false;
+  const int code = http.GET();
+  String response = code == HTTP_CODE_OK ? http.getString() : "";
+  http.end(); response.trim();
+  return code == HTTP_CODE_OK && response == "CAMERA_SLEEP";
+}
+void serviceCameraShutdown() {
+  static uint32_t lastAttempt = 0;
+  if (!cameraStopRequested.load()) { lastAttempt = 0; return; }
+  // Main has already asked the receiver to stop. No blocking receiver wait
+  // on this worker: continue to service the heartbeat while it exits.
+  if (previewActive.load()) return;
+  if (lastAttempt && millis() - lastAttempt < CAMERA_STANDBY_RETRY_MS) return;
+  CameraLifecycleGuard life(0);
+  if (!life.held() || !cameraStopRequested.load() || previewActive.load()) return;
+  lastAttempt = millis();
+  if (!stopMjpegPreview()) return;
+  releaseMjpegBuffers();
+  const bool online = WiFi.status() == WL_CONNECTED;
+  const bool remoteStopped = online && sendStopToSnapshot(cameraStopTarget);
+  cameraStandbyPending.store(!remoteStopped);
+  if (remoteStopped) {
+    cameraStopRequested.store(false);
+    Serial.println("[CAMERA] Standby confirmed");
+  } else if (!online) {
+    // Preserve existing offline behaviour: local receiver is stopped, remote
+    // camera has its own lease-based standby. No claim of measured remote power.
+    Serial.println("[CAMERA] Offline: local preview stopped; remote STOP pending");
   } else {
-    Serial.println("[CAMERA] Stop pending; retry from idle");
+    // Keep retrying remote STOP until the camera confirms standby.
+    Serial.println("[CAMERA] Remote STOP not confirmed; retrying");
   }
 }
 
-void retryCameraStandbyIfNeeded() {
-  if (systemState != STATE_IDLE || (!cameraStandbyPending && !coolingFanHeld(FAN_HOLD_CAMERA))) return;
-  if (static_cast<uint32_t>(millis() - lastCameraStandbyAttemptAt) < CAMERA_STANDBY_RETRY_MS) return;
-  // Offline: release a stale local camera hold once the receiver has exited.
-  // Online: retry the remote STOP without reasserting an offline-released hold.
-  stopCamera();
-}
 
 bool tftJpegOutput(int16_t x, int16_t y, uint16_t w, uint16_t h, uint16_t *bitmap) {
   // The camera uses the whole screen (no header/status bars are reserved any more).
@@ -2051,9 +2039,9 @@ void prepareCameraScreen(const String &mode, const String &name) {
 
 
 
-bool postFaceVerify(const String &userId, const String &roomId, uint8_t *jpegBuf, size_t jpegLen,
+bool postFaceVerify(const LocalFaceFrame &face, const String &userId, const String &roomId, const String &authId, uint8_t *jpegBuf, size_t jpegLen,
                     FaceBox *outBox, FaceReply *reply = nullptr);
-bool postFaceEnroll(const String &userId, uint8_t *jpegBuf, size_t jpegLen, FaceBox *outBox,
+bool postFaceEnroll(const LocalFaceFrame &face, const String &userId, uint8_t *jpegBuf, size_t jpegLen, FaceBox *outBox,
                     FaceReply *reply = nullptr);
 void drawFaceReticle(uint16_t color);
 void drawCameraFaceBox(const FaceBox &box, uint16_t color);
@@ -2094,7 +2082,7 @@ void drawCameraFaceBox(const FaceBox &box, uint16_t color) {
   const int radius = min(8, min(w, h) / 5);
   const int tick = min(12, min(w, h) / 5);
   const uint16_t stroke = uiAccent(color);
-  tft.drawRoundRect(left, top, w, h, radius, stroke);
+  tft.drawRect(left, top, w, h, uiAccent(color));
   tft.drawFastHLine(left + radius, top + 1, tick, stroke);
   tft.drawFastHLine(right - radius - tick + 1, top + 1, tick, stroke);
   tft.drawFastHLine(left + radius, bottom - 1, tick, stroke);
@@ -2151,7 +2139,7 @@ String normalizeServerUrl(String url) {
   return url;
 }
 
-String deviceSha256Hex(const String &data) {
+String deviceBytesSha256(const uint8_t *data, size_t length) {
   uint8_t hash[32];
   mbedtls_md_context_t ctx;
   mbedtls_md_init(&ctx);
@@ -2159,7 +2147,7 @@ String deviceSha256Hex(const String &data) {
   String hex = "";
   if (info && mbedtls_md_setup(&ctx, info, 0) == 0 &&
       mbedtls_md_starts(&ctx) == 0 &&
-      mbedtls_md_update(&ctx, (const unsigned char *)data.c_str(), data.length()) == 0 &&
+      mbedtls_md_update(&ctx, data, length) == 0 &&
       mbedtls_md_finish(&ctx, hash) == 0) {
     char buf[3];
     for (int i = 0; i < 32; i++) { sprintf(buf, "%02x", hash[i]); hex += buf; }
@@ -2194,7 +2182,7 @@ void deviceSignature(const String &method, const String &path, const String &bod
   snprintf(tsBuf, sizeof(tsBuf), "%llu", tsMs);
   ts = String(tsBuf);
   nonce = String((unsigned long)esp_random(), 16);
-  String bodyHash = deviceSha256Hex(body);
+  String bodyHash = deviceBytesSha256((const uint8_t *)body.c_str(), body.length());
   String canonical = method + "\n" + path + "\n" + ts + "\n" + nonce + "\n" + bodyHash;
   signature = deviceHmacHex(canonical);
 }
@@ -2209,38 +2197,99 @@ void applyDeviceHeaders(HTTPClient &http, const String &method, const String &pa
   http.addHeader("X-Device-Sig", signature);
 }
 
-String httpGet(const String &path, int connectTimeoutMs, int readTimeoutMs) {
-  if (WiFi.status() != WL_CONNECTED) return "";
+SemaphoreHandle_t backendHttpMutex = nullptr;
+std::atomic<bool> backendForegroundPending{false};
+
+class BackendHttpGuard {
+  bool held_;
+public:
+  explicit BackendHttpGuard(uint32_t waitMs) : held_(backendHttpMutex &&
+      xSemaphoreTake(backendHttpMutex, pdMS_TO_TICKS(waitMs)) == pdTRUE) {}
+  ~BackendHttpGuard() { if (held_) xSemaphoreGive(backendHttpMutex); }
+  bool held() const { return held_; }
+};
+
+class ForegroundBackendSession {
+  bool active_ = true;
+public:
+  ForegroundBackendSession() { backendForegroundPending.store(true); }
+  void release() { if (active_) { backendForegroundPending.store(false); active_ = false; } }
+  ~ForegroundBackendSession() { release(); }
+};
+
+bool backgroundBackendDeferred() {
+  return backendForegroundPending.load() || faceRequestBusy.load();
+}
+
+BackendReply backendCall(const String &path, const String &jsonBody, bool isPost,
+                         int connectTimeoutMs, int readTimeoutMs,
+                         uint32_t lockWaitMs, bool lowPriority) {
+  BackendReply reply;
+  if (WiFi.status() != WL_CONNECTED) { reply.state = BACKEND_OFFLINE; return reply; }
   ensureDeviceTimeSync();
-  if (epochMs() == 0) {
-    static uint32_t lastNotice = 0;
-    if (millis() - lastNotice >= 5000) { Serial.println("[AUTH] Waiting for NTP time before GET."); lastNotice = millis(); }
-    return "";
+  if (epochMs() == 0) { reply.state = BACKEND_TIME_PENDING; return reply; }
+  if (!backendHttpMutex) return reply;
+  if (lowPriority && backgroundBackendDeferred()) { reply.state = BACKEND_BUSY; return reply; }
+  BackendHttpGuard lock(lockWaitMs);
+  if (!lock.held() || (lowPriority && backgroundBackendDeferred())) {
+    reply.state = BACKEND_BUSY;
+    return reply;
   }
-  String url = normalizeServerUrl(activeServerUrl) + path;
+  if (WiFi.status() != WL_CONNECTED) { reply.state = BACKEND_OFFLINE; return reply; }
+  if (epochMs() == 0) { reply.state = BACKEND_TIME_PENDING; return reply; }
+  const uint32_t began = millis();
+  const String url = normalizeServerUrl(activeServerUrl) + path;
+  NetworkClient plain;
+  WiFiClientSecure secure;
+  const bool https = url.startsWith("https://");
+  if (https) {
+    // Existing TLS/device signing contract retained; certificate policy is unchanged.
+    secure.setInsecure();
+    secure.setHandshakeTimeout(max(2, connectTimeoutMs / 1000));
+  }
+  NetworkClient &transport = https ? static_cast<NetworkClient &>(secure) : plain;
   HTTPClient http;
   http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
   http.setConnectTimeout(connectTimeoutMs);
   http.setTimeout(readTimeoutMs);
-  String body = "";
-  if (url.startsWith("https://")) {
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setHandshakeTimeout(max(2, connectTimeoutMs / 1000));
-    if (!http.begin(client, url)) return "";
-    applyDeviceHeaders(http, "GET", path, "");
-    int code = http.GET();
-    if (code == HTTP_CODE_OK) body = http.getString();
-    http.end();
-  } else {
-    NetworkClient client;
-    if (!http.begin(client, url)) return "";
-    applyDeviceHeaders(http, "GET", path, "");
-    int code = http.GET();
-    if (code == HTTP_CODE_OK) body = http.getString();
-    http.end();
+  http.setReuse(false);
+  const char *responseHeaders[] = {"Retry-After"};
+  http.collectHeaders(responseHeaders, 1);
+  if (!http.begin(transport, url)) {
+    reply.state = BACKEND_TRANSPORT_ERROR;
+    reply.elapsedMs = millis() - began;
+    Serial.printf("[NET] %s setup failed elapsed=%lu ms uptime=%lu ms\n",
+                  isPost ? "POST" : "GET", reply.elapsedMs, (unsigned long)millis());
+    return reply;
   }
-  return body;
+  if (isPost) http.addHeader("Content-Type", "application/json");
+  applyDeviceHeaders(http, isPost ? "POST" : "GET", path, isPost ? jsonBody : String(""));
+  reply.status = isPost ? http.POST(jsonBody) : http.GET();
+  reply.state = reply.status > 0 ? BACKEND_RESPONSE : BACKEND_TRANSPORT_ERROR;
+  if (reply.status > 0) {
+    reply.body = http.getString();
+    if (reply.status == 429) reply.retryAfterMs = parseRetryAfterMs(http.header("Retry-After"));
+  }
+  if (reply.status < 0) {
+    char tlsMessage[128] = {};
+    const int tlsError = https ? secure.lastError(tlsMessage, sizeof(tlsMessage)) : 0;
+    Serial.printf("[NET] %s error=%d (%s) TLS-code=%d uptime=%lu ms heap=%u largest=%u\n",
+                  isPost ? "POST" : "GET", reply.status,
+                  HTTPClient::errorToString(reply.status).c_str(), tlsError,
+                  (unsigned long)millis(), ESP.getFreeHeap(), ESP.getMaxAllocHeap());
+  }
+  http.end();
+  reply.elapsedMs = millis() - began;
+  Serial.printf("[NET] %s HTTP=%d elapsed=%lu ms uptime=%lu ms\n",
+                isPost ? "POST" : "GET", reply.status, reply.elapsedMs, (unsigned long)millis());
+  return reply;
+}
+
+// Existing wrappers keep the same signatures and API response contract for enrollment/camera callers.
+String httpGet(const String &path, int connectTimeoutMs, int readTimeoutMs) {
+  BackendReply reply = backendCall(path, "", false, connectTimeoutMs, readTimeoutMs,
+                                   BACKEND_FOREGROUND_LOCK_MS, false);
+  return reply.state == BACKEND_RESPONSE && reply.status == HTTP_CODE_OK ? reply.body : String("");
 }
 
 String httpGet(const String &path) {
@@ -2249,42 +2298,10 @@ String httpGet(const String &path) {
 
 String httpPostJson(const String &path, const String &jsonBody, int *outStatus = nullptr,
                     int connectTimeoutMs = 10000, int readTimeoutMs = 15000) {
-  if (outStatus != nullptr) *outStatus = 0;
-  if (WiFi.status() != WL_CONNECTED) return "";
-  ensureDeviceTimeSync();
-  if (epochMs() == 0) {
-    static uint32_t lastNotice = 0;
-    if (millis() - lastNotice >= 5000) { Serial.println("[AUTH] Waiting for NTP time before POST."); lastNotice = millis(); }
-    return "";
-  }
-  String url = normalizeServerUrl(activeServerUrl) + path;
-  HTTPClient http;
-  http.setFollowRedirects(HTTPC_STRICT_FOLLOW_REDIRECTS);
-  http.setConnectTimeout(connectTimeoutMs);
-  http.setTimeout(readTimeoutMs);
-  String body = "";
-  if (url.startsWith("https://")) {
-    WiFiClientSecure client;
-    client.setInsecure();
-    client.setHandshakeTimeout(max(2, connectTimeoutMs / 1000));
-    if (!http.begin(client, url)) return "";
-    http.addHeader("Content-Type", "application/json");
-    applyDeviceHeaders(http, "POST", path, jsonBody);
-    int code = http.POST(jsonBody);
-    if (outStatus != nullptr) *outStatus = code;
-    if (code > 0) body = http.getString();
-    http.end();
-  } else {
-    NetworkClient client;
-    if (!http.begin(client, url)) return "";
-    http.addHeader("Content-Type", "application/json");
-    applyDeviceHeaders(http, "POST", path, jsonBody);
-    int code = http.POST(jsonBody);
-    if (outStatus != nullptr) *outStatus = code;
-    if (code > 0) body = http.getString();
-    http.end();
-  }
-  return body;
+  BackendReply reply = backendCall(path, jsonBody, true, connectTimeoutMs, readTimeoutMs,
+                                   BACKEND_FOREGROUND_LOCK_MS, false);
+  if (outStatus) *outStatus = reply.status;
+  return reply.state == BACKEND_RESPONSE ? reply.body : String("");
 }
 
 class MultipartBodyStream : public Stream {
@@ -2369,11 +2386,21 @@ bool parseUploadEndpoint(const String &url, UploadEndpoint &endpoint) {
   return true;
 }
 
-bool postMultipartStreaming(const String &path, const String &part1, uint8_t *jpegBuf,
+bool postMultipartStreaming(const String &path, const String &signedFields, const String &part1, uint8_t *jpegBuf,
                             size_t jpegLen, const String &part3, String &outResp,
                             FaceReply *reply = nullptr) {
   outResp = "";
   if (!jpegBuf || jpegLen < 4 || WiFi.status() != WL_CONNECTED || epochMs() == 0) {
+    if (reply) snprintf(reply->message, sizeof(reply->message), "WiFi/time not ready");
+    return false;
+  }
+  BackendHttpGuard backendLock(FACE_BACKEND_LOCK_MS);
+  if (!backendLock.held()) {
+    if (reply) snprintf(reply->message, sizeof(reply->message), "Backend busy; retrying");
+    Serial.println("[FACE-CONNECT] Backend transport occupied; upload deferred");
+    return false;
+  }
+  if (WiFi.status() != WL_CONNECTED || epochMs() == 0) {
     if (reply) snprintf(reply->message, sizeof(reply->message), "WiFi/time not ready");
     return false;
   }
@@ -2447,7 +2474,9 @@ bool postMultipartStreaming(const String &path, const String &part1, uint8_t *jp
   http.setTimeout(FACE_UPLOAD_TIMEOUT_MS);
   // Generate timestamp/nonce AFTER the handshake, immediately before sending.
   http.addHeader("Content-Type", "multipart/form-data; boundary=----LabSyncBoundary7344");
-  applyDeviceHeaders(http, "POST", path, "");
+  const String digest = deviceBytesSha256(jpegBuf, jpegLen);
+  if (digest.length() != 64) { http.end(); return false; }
+  applyDeviceHeaders(http, "POST", path, signedFields + "\n" + digest);
   MultipartBodyStream body(part1, jpegBuf, jpegLen, part3);
   const size_t total = part1.length() + jpegLen + part3.length();
   const uint32_t startedAt = millis();
@@ -2484,21 +2513,29 @@ bool postMultipartStreaming(const String &path, const String &part1, uint8_t *jp
   return sent && code >= 200 && code < 300;
 }
 
-bool postFaceVerify(const String &userId, const String &roomId, uint8_t *jpegBuf, size_t jpegLen,
+bool postFaceVerify(const LocalFaceFrame &face, const String &userId, const String &roomId, const String &authId, uint8_t *jpegBuf, size_t jpegLen,
                     FaceBox *outBox, FaceReply *reply) {
   const String boundary = "----LabSyncBoundary7344";
   const String CRLF = "\r\n";
+  const String boxData = String(face.x) + "," + String(face.y) + "," + String(face.w) + "," +
+                         String(face.h) + "," + String(face.score) + "," + String(face.count);
   String part1 = "--" + boundary + CRLF +
+                 "Content-Disposition: form-data; name=\"faceBox\"" + CRLF + CRLF +
+                 boxData + CRLF +
+                 "--" + boundary + CRLF +
                  "Content-Disposition: form-data; name=\"userId\"" + CRLF + CRLF + userId + CRLF +
                  "--" + boundary + CRLF +
                  "Content-Disposition: form-data; name=\"roomId\"" + CRLF + CRLF + roomId + CRLF +
+                 "--" + boundary + CRLF +
+                 "Content-Disposition: form-data; name=\"authId\"" + CRLF + CRLF + authId + CRLF +
                  "--" + boundary + CRLF +
                  "Content-Disposition: form-data; name=\"faceImage\"; "
                  "filename=\"face.jpg\"" + CRLF +
                  "Content-Type: image/jpeg" + CRLF + CRLF;
   String part3 = CRLF + "--" + boundary + "--" + CRLF;
   String response;
-  bool ok = postMultipartStreaming("/api/face/verify", part1, jpegBuf, jpegLen, part3, response, reply);
+  bool ok = postMultipartStreaming("/api/face/verify", userId + "\n" + roomId + "\n" + authId + "\n" + boxData,
+                                   part1, jpegBuf, jpegLen, part3, response, reply);
   if (!ok) return false;
   DynamicJsonDocument doc(1024);
   int jsonStart = response.indexOf('{');
@@ -2530,11 +2567,16 @@ bool postFaceVerify(const String &userId, const String &roomId, uint8_t *jpegBuf
   return success;
 }
 
-bool postFaceEnroll(const String &userId, uint8_t *jpegBuf, size_t jpegLen, FaceBox *outBox,
+bool postFaceEnroll(const LocalFaceFrame &face, const String &userId, uint8_t *jpegBuf, size_t jpegLen, FaceBox *outBox,
                     FaceReply *reply) {
   const String boundary = "----LabSyncBoundary7344";
   const String CRLF = "\r\n";
+  const String boxData = String(face.x) + "," + String(face.y) + "," + String(face.w) + "," +
+                         String(face.h) + "," + String(face.score) + "," + String(face.count);
   String part1 = "--" + boundary + CRLF +
+                 "Content-Disposition: form-data; name=\"faceBox\"" + CRLF + CRLF +
+                 boxData + CRLF +
+                 "--" + boundary + CRLF +
                  "Content-Disposition: form-data; name=\"userId\"" + CRLF + CRLF + userId + CRLF +
                  "--" + boundary + CRLF +
                  "Content-Disposition: form-data; name=\"faceImage\"; "
@@ -2542,7 +2584,7 @@ bool postFaceEnroll(const String &userId, uint8_t *jpegBuf, size_t jpegLen, Face
                  "Content-Type: image/jpeg" + CRLF + CRLF;
   String part3 = CRLF + "--" + boundary + "--" + CRLF;
   String response;
-  bool ok = postMultipartStreaming("/api/face/enroll-hardware", part1, jpegBuf, jpegLen,
+  bool ok = postMultipartStreaming("/api/face/enroll-hardware", userId + "\n\n" + boxData, part1, jpegBuf, jpegLen,
                                    part3, response, reply);
   if (!ok) {
     Serial.printf("[FACE-ENROLL] Network/HTTP error. Response len: %d\n", response.length());
@@ -2599,9 +2641,10 @@ struct FaceResult {
   FaceReply reply;
 };
 struct FaceJob {
+  LocalFaceFrame face;
   uint32_t session;
   FaceRequestMode mode;
-  String userId, roomId;
+  String userId, roomId, authId;
   uint8_t *jpeg;
   size_t length;
 };
@@ -2609,7 +2652,7 @@ struct FaceJob {
 uint32_t beginFaceSession();
 void faceRequestWorker(void *parameter);
 bool startFaceRequestAsync(FaceRequestMode mode, uint32_t session, const String &userId,
-                           const String &roomId, const uint8_t *jpeg, size_t jpegLen);
+                           const String &roomId, const String &authId, const uint8_t *jpeg, size_t jpegLen);
 bool takeFaceResult(uint32_t session, FaceRequestMode expectedMode, bool &success, FaceBox &box);
 bool finishPendingFaceRequest(uint32_t session, FaceRequestMode mode, bool &success, FaceBox &box,
                               uint16_t reticleColor);
@@ -2645,16 +2688,15 @@ void faceRequestWorker(void *parameter) {
                 ESP.getFreeHeap(), ESP.getMaxAllocHeap());
   if (activeFaceSession.load() == job->session) {
     if (job->mode == FACE_REQUEST_VERIFY)
-      result.success = postFaceVerify(job->userId, job->roomId, job->jpeg, job->length,
+      result.success = postFaceVerify(job->face, job->userId, job->roomId, job->authId, job->jpeg, job->length,
                                      &result.box, &result.reply);
     else if (job->mode == FACE_REQUEST_ENROLL)
-      result.success = postFaceEnroll(job->userId, job->jpeg, job->length, &result.box, &result.reply);
+      result.success = postFaceEnroll(job->face, job->userId, job->jpeg, job->length, &result.box, &result.reply);
   }
   free(job->jpeg);
   delete job;
   if (activeFaceSession.load() == result.session && faceResults)
     xQueueOverwrite(faceResults, &result);
-  releaseCoolingFan(FAN_HOLD_FACE_HTTP);
   faceRequestBusy.store(false);
   vTaskDelete(nullptr);
 }
@@ -2665,7 +2707,7 @@ bool hasJpegMarkers(const uint8_t *jpeg, size_t jpegLen) {
 }
 
 bool startFaceRequestAsync(FaceRequestMode mode, uint32_t session, const String &userId,
-                           const String &roomId, const uint8_t *jpeg, size_t jpegLen) {
+                           const String &roomId, const String &authId, const uint8_t *jpeg, size_t jpegLen) {
   if (!faceResults || faceResultsPending() || !hasJpegMarkers(jpeg, jpegLen) ||
       (faceNextAllowedAt && static_cast<int32_t>(millis() - faceNextAllowedAt) < 0)) return false;
   bool expected = false;
@@ -2686,8 +2728,10 @@ bool startFaceRequestAsync(FaceRequestMode mode, uint32_t session, const String 
   job->mode = mode;
   job->userId = userId;
   job->roomId = roomId;
+  job->authId = authId;
   job->jpeg = copy;
   job->length = jpegLen;
+  job->face = jpegLocalFace; // Snapshot before preview advances.
   // Leave room for TLS/network allocations; do not sacrifice the live preview.
   if (ESP.getFreeHeap() < 64000 || ESP.getMaxAllocHeap() < 32000) {
     free(copy); delete job;
@@ -2698,9 +2742,7 @@ bool startFaceRequestAsync(FaceRequestMode mode, uint32_t session, const String 
                   ESP.getFreeHeap(), ESP.getMaxAllocHeap());
     return false;
   }
-  holdCoolingFan(FAN_HOLD_FACE_HTTP);
   if (xTaskCreate(faceRequestWorker, "faceHttp", 16384, job, 1, nullptr) != pdPASS) {
-    releaseCoolingFan(FAN_HOLD_FACE_HTTP);
     free(copy);
     delete job;
     faceRequestBusy.store(false);
@@ -2731,7 +2773,7 @@ bool takeFaceResult(uint32_t session, FaceRequestMode expectedMode, bool &succes
     faceNextAllowedAt = now + 3000;
   } else {
     faceRateFailures = 0;
-    faceNextAllowedAt = now + FACE_REQUEST_INTERVAL_MS;
+    faceNextAllowedAt = success ? 0 : now + FACE_REQUEST_INTERVAL_MS;
   }
   return true;
 }
@@ -2810,16 +2852,19 @@ uint8_t alignmentSecondsRemaining(uint32_t now, uint32_t startedAt) {
       static_cast<uint8_t>((FACE_ALIGNMENT_MS - elapsed + 999) / 1000);
 }
 
-bool runLiveFaceSession(FaceRequestMode mode, const String &userId, const String &roomId) {
+bool runLiveFaceSession(FaceRequestMode mode, const String &userId, const String &roomId, const String &authId) {
   const uint32_t session = beginFaceSession();
   const bool enrolling = mode == FACE_REQUEST_ENROLL;
   const uint32_t started = millis();
   const uint32_t duration = enrolling ? ENROLL_MAX_TIME_MS : LIVE_VIEW_TIME_MS;
   uint32_t lastProgress = started, lastStatus = 0, alignmentStarted = 0;
-  uint32_t lastLiveAt = 0;
+  uint32_t lastLiveAt = 0, lastLocalAt = 0;
+  bool detectorUnavailable = false;
+  bool localSuitable = false;
   bool aligning = false, haveLive = false, completed = false;
   int attempts = 0, accepted = 0, required = 0;
   FaceBox box = {0, 0, 0, 0, false};
+  FaceBox localBox = {0, 0, 0, 0, false};
   uint16_t reticle = enrolling ? COLOR_YELLOW : COLOR_CYAN;
   String previousTop, previousBottom;
   tftShowStatus("Connecting live preview...", "Align your face with the guide", COLOR_CYAN);
@@ -2844,12 +2889,31 @@ bool runLiveFaceSession(FaceRequestMode mode, const String &userId, const String
     bool validFrame = length && hasJpegMarkers(jpegBuffer, length);
     if (validFrame) validFrame = displayJpegOnTFT(jpegBuffer, length);
     const uint32_t now = millis();
+    bool suitableFrame = false;
+    uint32_t frameCapturedAt = jpegFetchedAt;
     if (validFrame) {
       lastLiveAt = jpegFetchedAt;
       haveLive = true;
-      drawFaceReticle(reticle);
-      if (box.valid) drawCameraFaceBox(box, reticle);
+      const LocalFaceFrame &f = jpegLocalFace;
+      if (f.count == -2 || !f.metadataSeen) detectorUnavailable = true;
+      if (f.count >= 0) {
+        detectorUnavailable = false;
+        frameCapturedAt = jpegFetchedAt - f.ageMs;
+        const bool current = now - frameCapturedAt <= 3000;
+        const int cx = f.x + f.w / 2, cy = f.y + f.h / 2;
+        suitableFrame = current && f.count == 1 && f.score >= 30 &&
+            f.w >= 50 && f.h >= 55 && cx >= 95 && cx <= 225 && cy >= 55 && cy <= 185;
+        localSuitable = suitableFrame;
+        lastLocalAt = now;
+        localBox = {f.x, f.y, f.w, f.h, f.count == 1};
+        if (!suitableFrame) aligning = false;
+      }
+      // Local box is immediate; server recognition result still decides access.
+      drawFaceReticle(localSuitable ? COLOR_GREEN : reticle);
+      if (localBox.valid && now - lastLocalAt <= 3000)
+        drawCameraFaceBox(localBox, localSuitable ? COLOR_GREEN : COLOR_YELLOW);
     }
+    if (lastLocalAt && now - lastLocalAt > 5500) { localSuitable = false; aligning = false; }
     if (WiFi.status() != WL_CONNECTED) {
       aligning = false;
       tftShowStatus("Wi-Fi disconnected", "Face check needs a connection", COLOR_YELLOW);
@@ -2879,27 +2943,32 @@ bool runLiveFaceSession(FaceRequestMode mode, const String &userId, const String
       bottom = "Maximum attempts reached";
       break;
     } else {
-      // Start only when a newly displayed frame is available.
-      if (!aligning && validFrame) { aligning = true; alignmentStarted = now; }
+      // Timer starts with a locally detected suitable face, not just any JPEG.
+      if (!localSuitable) {
+        aligning = false;
+        top = "Align your face";
+        bottom = detectorUnavailable ? "Camera detector not ready" : "Waiting for local face detection";
+      }
+      if (!aligning && suitableFrame) { aligning = true; alignmentStarted = now; }
       if (aligning) {
-        countdown = alignmentSecondsRemaining(now, alignmentStarted);
+        countdown = enrolling ? alignmentSecondsRemaining(now, alignmentStarted) : 0;
         top = countdown ? "Align your face" : "Image capturing...";
         bottom = enrolling && required > 0 ? "Accepted " + String(accepted) + "/" + String(required)
                                            : "Look at the camera; hold still";
         // Never upload the cached frame from before the countdown ended.
-        const bool afterDeadline = static_cast<int32_t>(jpegFetchedAt - (alignmentStarted + FACE_ALIGNMENT_MS)) >= 0;
-        if (countdown == 0 && validFrame && afterDeadline &&
-            startFaceRequestAsync(mode, session, userId, roomId, jpegBuffer, length)) {
+        const bool afterDeadline = !enrolling || static_cast<int32_t>(frameCapturedAt - (alignmentStarted + FACE_ALIGNMENT_MS)) >= 0;
+        if (countdown == 0 && suitableFrame && afterDeadline &&
+            startFaceRequestAsync(mode, session, userId, roomId, authId, jpegBuffer, length)) {
           ++attempts;
           aligning = false;
           reticle = enrolling ? COLOR_YELLOW : COLOR_CYAN;
           top = "Image capturing...";
           bottom = "Sending image; live preview active";
-          Serial.printf("[CAPTURE] Attempt %d: fresh JPEG queued after 4-second alignment\n", attempts);
+          Serial.printf("[CAPTURE] Attempt %d: fresh locally detected JPEG queued\n", attempts);
         }
       } else {
-        top = "Preparing live countdown";
-        bottom = "Look at the camera";
+        if (!top.length()) top = "Align your face";
+        if (!bottom.length()) bottom = detectorUnavailable ? "Camera detector not ready" : "Waiting for local face detection";
       }
     }
     drawCaptureCountdown(aligning ? countdown : 0);
@@ -2979,6 +3048,107 @@ void rememberCompletedEnrollment(const String &userId, int fingerId) {
     Serial.println("ERROR: Enrollment completed, but completion record was not saved.");
 }
 
+bool cleanupPending = true;
+uint32_t lastCleanupAttempt = 0;
+// RAM backup only if NVS write fails; retry persistence each cleanup.
+std::vector<int> volatileCleanupSlots;
+constexpr uint8_t CLEANUP_STAGED = 1, CLEANUP_DELETE = 2;
+bool markSlotForCleanup(int id, bool staged = false);
+bool slotCleanupMarked(int id) {
+  Preferences prefs;
+  for (int pending : volatileCleanupSlots) if (pending == id) return true;
+  if (!prefs.begin("ls_cleanup", false)) return true; // fail closed if flash cannot be read
+  const String key = "d" + String(id);
+  const bool marked = prefs.isKey(key.c_str());
+  prefs.end(); return marked;
+}
+bool markSlotForCleanup(int id, bool staged) {
+  if (id < 1 || id > finger.capacity) return false;
+  Preferences prefs;
+  bool ok = false;
+  if (prefs.begin("ls_cleanup", false)) {
+    const String key = "d" + String(id);
+    ok = prefs.putUChar(key.c_str(), staged ? CLEANUP_STAGED : CLEANUP_DELETE) > 0;
+    prefs.end();
+  }
+  cleanupPending = true;
+  if (!ok && !staged) {
+    bool found = false;
+    for (int pending : volatileCleanupSlots) if (pending == id) found = true;
+    if (!found) volatileCleanupSlots.push_back(id);
+  }
+  return ok;
+}
+void clearCleanupMark(int id) {
+  for (auto it = volatileCleanupSlots.begin(); it != volatileCleanupSlots.end();) {
+    if (*it == id) it = volatileCleanupSlots.erase(it); else ++it;
+  }
+  Preferences prefs;
+  if (!prefs.begin("ls_cleanup", false)) { cleanupPending = true; return; }
+  const String key = "d" + String(id);
+  if (prefs.isKey(key.c_str()) && !prefs.remove(key.c_str())) cleanupPending = true;
+  prefs.end();
+}
+bool slotReadAbsent(int status) {
+  return status == FINGERPRINT_BADLOCATION || status == FINGERPRINT_DBRANGEFAIL ||
+         status == FINGERPRINT_NOTFOUND;
+}
+bool discardFingerprintSlot(int id, int maxAttempts = 2) {
+  if (!fingerprintReady || id < 1 || id > finger.capacity) return false;
+  const bool journaled = markSlotForCleanup(id);
+  if (!journaled) Serial.println("[FP-CLEANUP] NVS journal unavailable; will attempt sensor cleanup");
+  for (int attempt = 1; attempt <= maxAttempts; ++attempt) {
+    const int deleted = finger.deleteModel(id);
+    const int first = finger.loadModel(id);
+    const int second = finger.loadModel(id);
+    if ((deleted == FINGERPRINT_OK && slotReadAbsent(first) && slotReadAbsent(second)) ||
+        (first == FINGERPRINT_NOTFOUND && second == FINGERPRINT_NOTFOUND)) {
+      clearCompletedEnrollment(id);
+      clearCleanupMark(id);
+      Serial.printf("[FP-CLEANUP] slot %d deletion/readback verified\n", id);
+      return true;
+    }
+    Serial.printf("[FP-CLEANUP] slot %d pending delete=0x%02X reads=0x%02X/0x%02X\n",
+                  id, deleted, first, second);
+    if (first == FINGERPRINT_PACKETRECIEVEERR || second == FINGERPRINT_PACKETRECIEVEERR) break;
+  }
+  cleanupPending = true;
+  return false;
+}
+void retryPendingFingerprintCleanup() {
+  if (!cleanupPending || !fingerprintReady || systemState != STATE_IDLE ||
+      millis() - lastCleanupAttempt < 10000) return;
+  lastCleanupAttempt = millis();
+  cleanupPending = false;
+  Preferences prefs;
+  if (!prefs.begin("ls_cleanup", false)) { cleanupPending = true; return; }
+  int pendingId = -1;
+  uint8_t cleanupType = CLEANUP_DELETE;
+  if (!volatileCleanupSlots.empty()) pendingId = volatileCleanupSlots.front();
+  else for (int id = 1; id <= finger.capacity; ++id) {
+    const String key = "d" + String(id);
+    if (prefs.isKey(key.c_str())) {
+      pendingId = id; cleanupType = prefs.getUChar(key.c_str(), CLEANUP_DELETE); break;
+    }
+  }
+  prefs.end();
+  if (pendingId > 0) {
+    // If power was lost just AFTER completion was persisted, keep the successful template.
+    if (cleanupType == CLEANUP_STAGED) {
+      Preferences completed;
+      if (completed.begin("ls_enroll", false)) {
+        const String key = "f" + String(pendingId);
+        const bool finalized = completed.getString(key.c_str(), "").length() > 0;
+        completed.end();
+        if (finalized) { clearCleanupMark(pendingId); cleanupPending = true; return; }
+      }
+    }
+    // Only one cleanup per pass. Never run concurrently with another UART command.
+    const bool cleaned = discardFingerprintSlot(pendingId, 1);
+    cleanupPending = true;
+    if (!cleaned) Serial.println("[FP-CLEANUP] Retry remains pending");
+  }
+}
 int findPendingFingerprint(const String &userId) {
   if (!fingerprintReady || !userId.length()) return -1;
   Preferences prefs;
@@ -2987,7 +3157,7 @@ int findPendingFingerprint(const String &userId) {
   int found = -1;
   for (int id = 1; id <= finger.capacity; ++id) {
     const String key = "p" + String(id);
-    if (prefs.getString(key.c_str(), "") == identity &&
+    if (prefs.getString(key.c_str(), "") == identity && !slotCleanupMarked(id) &&
         finger.loadModel(id) == FINGERPRINT_OK) { found = id; break; }
   }
   prefs.end();
@@ -3063,19 +3233,51 @@ bool linkFingerprintToBackend(const String &userId, const String &userName,
   return true;
 }
 
-bool getUserByFingerId(int fingerId, String &outUserId, String &outUserName, String &outRole,
-                       bool &outFaceEnrolled) {
-  String response = httpGet("/api/esp32/user-by-finger/" + String(fingerId));
-  if (response.length() == 0) return false;
+UserLookupState classifyLookupTransport(const BackendReply &reply) {
+  switch (reply.state) {
+    case BACKEND_OFFLINE: return LOOKUP_OFFLINE;
+    case BACKEND_TIME_PENDING: return LOOKUP_TIME_PENDING;
+    case BACKEND_BUSY: return LOOKUP_BUSY;
+    case BACKEND_NOT_READY:
+    case BACKEND_TRANSPORT_ERROR: return LOOKUP_TRANSPORT_ERROR;
+    default: break;
+  }
+  if (reply.status == 401 || reply.status == 403) return LOOKUP_AUTH_REJECTED;
+  if (reply.status == 429 || reply.status >= 500) return LOOKUP_SERVER_BUSY;
+  // A generic 404 is NOT sufficient evidence of an unregistered fingerprint.
+  if (reply.status != HTTP_CODE_OK && reply.status != 404) return LOOKUP_INVALID_REPLY;
+  return LOOKUP_FOUND; // Candidate JSON response, not yet an identified user.
+}
+
+UserLookupState lookupUserByFingerIdDetailed(int fingerId, String &outUserId, String &outUserName,
+                                            String &outRole, bool &outFaceEnrolled,
+                                            int connectMs, int readMs, uint32_t waitMs,
+                                            int &outHttpStatus) {
+  outUserId = ""; outUserName = ""; outRole = "user"; outFaceEnrolled = false;
+  const BackendReply reply = backendCall("/api/esp32/user-by-finger/" + String(fingerId),
+                                        "", false, connectMs, readMs, waitMs, false);
+  outHttpStatus = reply.status;
+  const UserLookupState transportResult = classifyLookupTransport(reply);
+  if (transportResult != LOOKUP_FOUND) return transportResult;
   DynamicJsonDocument doc(512);
-  if (deserializeJson(doc, response) != DeserializationError::Ok) return false;
-  if (!(doc["found"] | false)) return false;
+  if (deserializeJson(doc, reply.body) != DeserializationError::Ok || !doc["found"].is<bool>())
+    return LOOKUP_INVALID_REPLY;
+  if (!doc["found"].as<bool>()) return LOOKUP_NOT_FOUND;
+  if (reply.status != HTTP_CODE_OK) return LOOKUP_INVALID_REPLY;
   outUserId = doc["userId"] | "";
+  if (!outUserId.length()) return LOOKUP_INVALID_REPLY;
   outUserName = doc["userName"] | "";
   outRole = doc["role"] | "user";
   outFaceEnrolled = doc["faceEnrolled"] | false;
   if (!outFaceEnrolled && hasCompletedEnrollment(outUserId, fingerId)) outFaceEnrolled = true;
-  return outUserId.length() > 0;
+  return LOOKUP_FOUND;
+}
+
+bool getUserByFingerId(int fingerId, String &outUserId, String &outUserName, String &outRole,
+                       bool &outFaceEnrolled) {
+  int status = 0;
+  return lookupUserByFingerIdDetailed(fingerId, outUserId, outUserName, outRole, outFaceEnrolled,
+                                      10000, 15000, BACKEND_FOREGROUND_LOCK_MS, status) == LOOKUP_FOUND;
 }
 
 bool getUserByFingerId(int fingerId, String &outUserId, String &outUserName, String &outRole) {
@@ -3089,29 +3291,33 @@ bool getUserByFingerId(int fingerId, String &outUserId, String &outUserName) {
   return getUserByFingerId(fingerId, outUserId, outUserName, dummyRole, dummyFace);
 }
 
-bool getNextAvailableUser(String &outUserId, String &outUserName, String &outRole,
-                          const String &requestedRole = "") {
-  String path = "/api/esp32/next-available-user";
-  if (requestedRole.length() > 0) path += "?role=" + requestedRole;
-  String response = httpGet(path);
-  if (response.length() == 0) return false;
-  DynamicJsonDocument doc(512);
-  if (deserializeJson(doc, response) != DeserializationError::Ok) return false;
-  if (!(doc["found"] | false)) return false;
-  outUserId = doc["userId"] | "";
-  outUserName = doc["userName"] | "";
-  outRole = doc["role"] | "user";
-  return outUserId.length() > 0;
-}
-
-void notifyFingerprintVerified(const String &userId, int fingerId) {
+String notifyFingerprintVerified(const String &userId, int fingerId, BackendReply &reply) {
   StaticJsonDocument<256> doc;
   doc["roomId"] = ROOM_ID;
   doc["userId"] = userId;
   doc["fingerId"] = fingerId;
   String body;
   serializeJson(doc, body);
-  httpPostJson("/api/esp32/fingerprint-verified", body);
+  reply = backendCall("/api/esp32/fingerprint-verified", body, true,
+                      BACKEND_CONNECT_MS, BACKEND_READ_MS, BACKEND_FOREGROUND_LOCK_MS, false);
+  if (reply.state != BACKEND_RESPONSE || reply.status < 200 || reply.status >= 300 ||
+      reply.body.length() == 0) return "";
+  StaticJsonDocument<384> result;
+  if (deserializeJson(result, reply.body) != DeserializationError::Ok ||
+      !result["success"].is<bool>() || !result["success"].as<bool>()) return "";
+  return result["authId"] | "";
+}
+
+void clearPendingFaceAuth(const String &authId) {
+  if (!authId.length()) return;
+  StaticJsonDocument<128> doc;
+  doc["authId"] = authId;
+  String body;
+  serializeJson(doc, body);
+  int status = 0;
+  httpPostJson(String("/api/esp32/clear-pending/") + ROOM_ID, body, &status, 2500, 4000);
+  if (status < 200 || status >= 300)
+    Serial.printf("[AUTH] Pending session clear not confirmed HTTP=%d\n", status);
 }
 
 void openDoor() {
@@ -3131,19 +3337,32 @@ void openDoor() {
 }
 
 void reportDoorClosedIfPending() {
-  if (WiFi.status() != WL_CONNECTED || !takeDoorClosedReport()) return;
+  if (WiFi.status() != WL_CONNECTED || backgroundBackendDeferred() || !takeDoorClosedReport()) return;
   StaticJsonDocument<128> doc;
   doc["roomId"] = ROOM_ID;
   String body;
   serializeJson(doc, body);
-  httpPostJson("/api/esp32/door-closed", body);
+  const BackendReply reply = backendCall("/api/esp32/door-closed", body, true,
+                                         BACKEND_CONNECT_MS, BACKEND_READ_MS, 0, true);
+  if (reply.state != BACKEND_RESPONSE || reply.status < 200 || reply.status >= 300) {
+    portENTER_CRITICAL(&doorStateMux);
+    if (!doorRelayUnlocked) doorClosedReportPending = true;
+    portEXIT_CRITICAL(&doorStateMux);
+  }
+}
+
+void resetHeartbeatSchedule() {
+  lastHeartbeat = 0;
+  heartbeatScheduled = false;
+  heartbeatFailureCount = 0;
 }
 
 void sendHeartbeat() {
-  unsigned long now = millis();
-  if (now - lastHeartbeat < HEARTBEAT_INTERVAL_MS) return;
-  if (WiFi.status() != WL_CONNECTED) return;
-  lastHeartbeat = now;
+  if (WiFi.status() != WL_CONNECTED || !bootComplete.load() || backgroundBackendDeferred()) return;
+  ensureDeviceTimeSync();
+  if (epochMs() == 0) return; // no fake HTTP 0 failure while clock is not ready
+  const uint32_t now = millis();
+  if (heartbeatScheduled && static_cast<int32_t>(now - heartbeatNextAt) < 0) return;
   StaticJsonDocument<320> doc;
   doc["roomId"] = ROOM_ID;
   doc["deviceId"] = "ESP32-" + String(ROOM_ID);
@@ -3152,7 +3371,28 @@ void sendHeartbeat() {
   doc["uptime"] = millis() / 1000;
   String body;
   serializeJson(doc, body);
-  httpPostJson("/api/esp32/heartbeat", body, nullptr, 1200, 1500);
+  const BackendReply reply = backendCall("/api/esp32/heartbeat", body, true,
+                                         BACKEND_CONNECT_MS, BACKEND_READ_MS, 0, true);
+  if (reply.state == BACKEND_BUSY || reply.state == BACKEND_TIME_PENDING ||
+      reply.state == BACKEND_OFFLINE) return; // not an attempted HTTP transmission
+  const uint32_t completedAt = millis();
+  heartbeatScheduled = true;
+  if (reply.state == BACKEND_RESPONSE && reply.status >= 200 && reply.status < 300) {
+    lastHeartbeat = completedAt;
+    heartbeatFailureCount = 0;
+    heartbeatNextAt = completedAt + HEARTBEAT_INTERVAL_MS;
+    Serial.printf("[HEARTBEAT] OK HTTP=%d elapsed=%lu ms uptime=%lu ms\n",
+                  reply.status, reply.elapsedMs, (unsigned long)completedAt);
+  } else {
+    heartbeatFailureCount = min(static_cast<uint8_t>(4), static_cast<uint8_t>(heartbeatFailureCount + 1));
+    uint32_t backoff = HEARTBEAT_RETRY_MIN_MS << (heartbeatFailureCount - 1);
+    if (backoff > HEARTBEAT_RETRY_MAX_MS) backoff = HEARTBEAT_RETRY_MAX_MS;
+    if (reply.retryAfterMs > backoff) backoff = reply.retryAfterMs;
+    heartbeatNextAt = completedAt + backoff;
+    Serial.printf("[HEARTBEAT] Failed HTTP=%d state=%d; retry in %lu s uptime=%lu ms\n",
+                  reply.status, (int)reply.state, (unsigned long)(backoff / 1000UL),
+                  (unsigned long)completedAt);
+  }
 }
 
 String getFingerprintErrorString(int p) {
@@ -3185,32 +3425,62 @@ void reportEnrollmentFailure(const String &userId, const String &userName, int e
   httpPostJson("/api/esp32/enrollment-failed", body);
 }
 
+void reportFaceEnrollmentFailure(const String &userId, int fingerId, const String &message) {
+  StaticJsonDocument<256> doc;
+  doc["userId"] = userId;
+  doc["fingerId"] = fingerId;
+  doc["message"] = message;
+  String body;
+  serializeJson(doc, body);
+  httpPostJson("/api/esp32/face-enrollment-failed", body, nullptr, 1200, 1800);
+}
+
+void reportFaceEnrollmentStarted(const String &userId, int fingerId) {
+  StaticJsonDocument<192> doc;
+  doc["userId"] = userId;
+  doc["fingerId"] = fingerId;
+  String body;
+  serializeJson(doc, body);
+  httpPostJson("/api/esp32/face-enrollment-started", body, nullptr, 1200, 1800);
+}
+
 bool runFaceRegistrationOnly(const String &userId, const String &userName,
                              const String &role = "user", int fingerId = 0) {
   uiEnrollment = true;
   uiStage = UI_STAGE_FACE;
-  tftShowFullScreen("ENROLL STEP 2/2", "Waking camera...", COLOR_CYAN);
-  if (!startCamera()) {
-    stopCamera(); // A failed wake can still leave the camera drawing power.
-    tftShowFullScreen("CAMERA ERROR", "Unable to wake camera", COLOR_RED);
-    uiDelay(2000);
+  bool completed = false;
+  if (!markSlotForCleanup(fingerId, true)) {
+    discardFingerprintSlot(fingerId);
+    tftShowFullScreen("ENROLL FAILED", "Cleanup journal unavailable", COLOR_RED);
     return false;
   }
-  prepareCameraScreen("FACE REGISTRATION", userName);
-  const bool completed = runLiveFaceSession(FACE_REQUEST_ENROLL, userId, "");
-  if (completed) tftShowStatus("Face enrollment completed", "Saving result...", COLOR_GREEN);
-  stopCamera();
+  reportFaceEnrollmentStarted(userId, fingerId);
+  {
+    FaceFingerprintPause pause;
+    tftShowFullScreen("ENROLL STEP 2/2", "Waking camera...", COLOR_CYAN);
+    if (!startCamera()) {
+      stopCamera();
+      tftShowFullScreen("CAMERA ERROR", "Unable to wake camera", COLOR_RED);
+    } else {
+      prepareCameraScreen("FACE REGISTRATION", userName);
+      completed = runLiveFaceSession(FACE_REQUEST_ENROLL, userId, "", "");
+      stopCamera();
+    }
+  }
   if (completed) {
     rememberCompletedEnrollment(userId, fingerId);
+    clearCleanupMark(fingerId);
     uiStage = UI_STAGE_ACCESS; uiAccessComplete = true;
     tftShowFullScreen(role.equalsIgnoreCase("admin") ? "ADMIN ENROLLED" : "USER ENROLLED",
                       userName, COLOR_GREEN);
     tftShowStatus("Enrollment completed", "All samples finalized", COLOR_GREEN);
   } else {
-    tftShowFullScreen("FACE INCOMPLETE", "Fingerprint kept; retry face", COLOR_RED);
-    const String detail = lastFaceReply.message[0] ? String(lastFaceReply.message)
-                                                   : "No completed face response";
-    tftShowStatus(detail.substring(0, 37), "Touch saved finger to retry", COLOR_YELLOW);
+    // Keep the fingerprint linked so the user can retry face enrollment by
+    // scanning it again. Access remains blocked until backend face approval.
+    reportFaceEnrollmentFailure(userId, fingerId, "Face capture did not complete; scan the saved fingerprint to retry.");
+    clearCleanupMark(fingerId);
+    tftShowFullScreen("FACE ENROLL FAILED", "Fingerprint saved", COLOR_YELLOW);
+    tftShowStatus("Face enrollment unsuccessful", "Scan finger to retry", COLOR_YELLOW);
   }
   uiDelay(700);
   return completed;
@@ -3386,6 +3656,9 @@ bool runEnrollmentSequence(const String &userId, const String &userName,
   uiBeginWorkflow(true);
   const int pendingSlot = findPendingFingerprint(userId);
   if (pendingSlot > 0) {
+    if (!markSlotForCleanup(pendingSlot, true)) {
+      tftShowFullScreen("ENROLL FAILED", "Cleanup journal unavailable", COLOR_RED); return false;
+    }
     Serial.printf("[ENROLL] Rechecking saved fingerprint slot %d before linking\n", pendingSlot);
     int verifyError = FINGERPRINT_NOFINGER;
     const String oldSlots = replacedFingerprintSlots(pendingSlot);
@@ -3393,6 +3666,7 @@ bool runEnrollmentSequence(const String &userId, const String &userName,
         verifyReplacementSlot(pendingSlot, "Verify saved finger", "Final ID check", verifyError) :
         verifyEnrollmentSlot(pendingSlot, "Verify saved finger", "Final ID check", verifyError);
     if (!verified) {
+      discardFingerprintSlot(pendingSlot);
       tftShowFullScreen("VERIFY FAILED", "Saved finger not matched", COLOR_RED);
       uiDelay(1500);
       return false;
@@ -3407,22 +3681,21 @@ bool runEnrollmentSequence(const String &userId, const String &userName,
       if (loaded == FINGERPRINT_BADLOCATION || loaded == FINGERPRINT_DBRANGEFAIL ||
           loaded == FINGERPRINT_NOTFOUND) continue;
       if (loaded != FINGERPRINT_OK || !mayReplaceEnrollmentSlot(oldId, userId) ||
-          finger.deleteModel(oldId) != FINGERPRINT_OK) {
+          !discardFingerprintSlot(oldId)) {
+        discardFingerprintSlot(pendingSlot);
         tftShowFullScreen("ENROLL FAILED", "Old ID cleanup pending", COLOR_RED);
         return false;
       }
-      clearCompletedEnrollment(oldId);
     }
     uiPrintComplete = true;
     if (!linkFingerprintToBackend(userId, userName, role, pendingSlot)) {
-      tftShowFullScreen("LINK PENDING", "Fingerprint kept; retry later", COLOR_YELLOW);
+      discardFingerprintSlot(pendingSlot);
+      tftShowFullScreen("ENROLL FAILED", "Backend link failed; retry enrollment", COLOR_YELLOW);
       uiDelay(2000);
       return false;
     }
     return runFaceRegistrationOnly(userId, userName, role, pendingSlot);
   }
-  // Deferred fan for admin enrollment start.
-  scheduleCoolingFan(FAN_DEFER_MS);
   int nextId = -1;
   for (int id = 1; id <= finger.capacity; id++) {
     int result = finger.loadModel(id);
@@ -3431,7 +3704,11 @@ bool runEnrollmentSequence(const String &userId, const String &userName,
       uiDelay(1500);
       return false; // A communication error must not be treated as an empty slot.
     }
-    if (result != FINGERPRINT_OK) { nextId = id; break; }
+    if (slotCleanupMarked(id)) continue;
+    if (slotReadAbsent(result)) { nextId = id; break; }
+    if (result != FINGERPRINT_OK) {
+      tftShowFullScreen("ENROLL FAILED", "Unclear sensor slot status", COLOR_RED); return false;
+    }
   }
   if (nextId < 1) {
     tftShowFullScreen("ENROLL FAILED", "No free sensor slots", COLOR_RED);
@@ -3482,17 +3759,21 @@ bool runEnrollmentSequence(const String &userId, const String &userName,
     return false;
   }
   clearCompletedEnrollment(nextId);
+  if (!markSlotForCleanup(nextId, true)) {
+    tftShowFullScreen("ENROLL FAILED", "Cannot persist cleanup journal", COLOR_RED); return false;
+  }
   p = finger.storeModel(nextId);
   if (p != FINGERPRINT_OK) {
+    discardFingerprintSlot(nextId);
     reportEnrollmentFailure(userId, userName, p, "Storage");
     return false;
   }
   String duplicateSlots = "";
   if (oldSlot > 0 &&
-      !findAllExistingEnrollmentSlots(nextId, oldSlot, userId, duplicateSlots, p)) {
-    const int cleanup = finger.deleteModel(nextId);
-    Serial.printf("[ENROLL] Duplicate check failed; new slot %d cleanup: 0x%02X\n",
-                  nextId, cleanup);
+    !findAllExistingEnrollmentSlots(nextId, oldSlot, userId, duplicateSlots, p)) {
+    const bool cleanup = discardFingerprintSlot(nextId);
+    Serial.printf("[ENROLL] Duplicate check failed; new slot %d cleanup: %s\n",
+                  nextId, cleanup ? "verified" : "pending");
     tftShowFullScreen("ENROLL FAILED", "Duplicate IDs unconfirmed", COLOR_RED);
     return false;
   }
@@ -3503,13 +3784,13 @@ bool runEnrollmentSequence(const String &userId, const String &userName,
     const uint8_t progress = static_cast<uint8_t>((scan - 1) * 100 / FP_ENROLL_PLACEMENTS);
     const String prompt = "Place SAME finger (" + String(scan) + "/6)";
     const String status = "Progress " + String(progress) + "% (" + String(scan) + "/6)";
-    const bool verified = oldSlot > 0 ? verifyReplacementSlot(nextId, prompt, status, p)
+    const bool verified = duplicateSlots.length() ? verifyReplacementSlot(nextId, prompt, status, p)
                                       : verifyEnrollmentSlot(nextId, prompt, status, p);
     if (!verified) {
-      const int deleted = finger.deleteModel(nextId);
-      Serial.printf("[ENROLL] Discard unverified slot %d: 0x%02X\n", nextId, deleted);
+      const bool deleted = discardFingerprintSlot(nextId);
+      Serial.printf("[ENROLL] Discard unverified slot %d: %s\n", nextId, deleted ? "verified" : "pending");
       reportEnrollmentFailure(userId, userName, p, "Enrollment consistency");
-      tftShowFullScreen("ENROLL FAILED", deleted == FINGERPRINT_OK ?
+      tftShowFullScreen("ENROLL FAILED", deleted ?
                         "Finger did not match" : "Sensor cleanup needed", COLOR_RED);
       uiDelay(1500);
       return false;
@@ -3518,44 +3799,30 @@ bool runEnrollmentSequence(const String &userId, const String &userName,
                   "Progress " + String(scan * 100 / FP_ENROLL_PLACEMENTS) + "%", COLOR_GREEN);
     uiDelay(250);
   }
-  const bool finalVerified = oldSlot > 0 ?
+  const bool finalVerified = duplicateSlots.length() ?
       verifyReplacementSlot(nextId, "Verify saved finger", "Final ID check", p) :
       verifyEnrollmentSlot(nextId, "Verify saved finger", "Final ID check", p);
   if (!finalVerified) {
-    const int deleted = finger.deleteModel(nextId);
-    Serial.printf("[ENROLL] Discard unverified slot %d: 0x%02X\n", nextId, deleted);
+    const bool deleted = discardFingerprintSlot(nextId);
+    Serial.printf("[ENROLL] Discard unverified slot %d: %s\n", nextId, deleted ? "verified" : "pending");
     reportEnrollmentFailure(userId, userName, p, "Final fingerprint verification");
-    tftShowFullScreen("VERIFY FAILED", deleted == FINGERPRINT_OK ?
+    tftShowFullScreen("VERIFY FAILED", deleted ?
                       "Finger did not match" : "Sensor cleanup needed", COLOR_RED);
     uiDelay(1500);
     return false;
   }
-  if (oldSlot > 0) {
-    // Keep the old template until the new one has passed every scan. The new
-    // slot was selected while the old slots were occupied, so its ID differs.
-    int removed = 0;
+  if (duplicateSlots.length()) {
+    // Every detected duplicate was checked for ownership before reaching this point.
     for (int start = 0; start < duplicateSlots.length();) {
       int end = duplicateSlots.indexOf(',', start);
       if (end < 0) end = duplicateSlots.length();
       const int duplicateId = duplicateSlots.substring(start, end).toInt();
       start = end + 1;
-      p = finger.deleteModel(duplicateId);
-      if (p != FINGERPRINT_OK) {
-        Serial.printf("[ENROLL] Old slot %d delete failed: 0x%02X\n", duplicateId, p);
-        if (removed == 0 && finger.loadModel(duplicateId) == FINGERPRINT_OK) {
-          const int cleanup = finger.deleteModel(nextId);
-          Serial.printf("[ENROLL] New slot %d rollback: 0x%02X\n", nextId, cleanup);
-        } else {
-          // Partial or uncertain cleanup: preserve the verified new template.
-          rememberPendingFingerprint(userId, nextId);
-          rememberReplacedFingerprint(nextId, duplicateSlots);
-        }
-        tftShowFullScreen("ENROLL FAILED", "Old ID cleanup failed", COLOR_RED);
+      if (!mayReplaceEnrollmentSlot(duplicateId, userId) || !discardFingerprintSlot(duplicateId)) {
+        discardFingerprintSlot(nextId);
+        tftShowFullScreen("ENROLL FAILED", "Old ID cleanup pending", COLOR_RED);
         return false;
       }
-      ++removed;
-      Serial.printf("[ENROLL] Removed old sensor slot %d\n", duplicateId);
-      clearCompletedEnrollment(duplicateId);
     }
     rememberReplacedFingerprint(nextId, duplicateSlots);
   }
@@ -3563,68 +3830,14 @@ bool runEnrollmentSequence(const String &userId, const String &userName,
   uiDrawWorkflowBar();
   rememberPendingFingerprint(userId, nextId);
   if (!linkFingerprintToBackend(userId, userName, role, nextId)) {
-    tftShowFullScreen("LINK PENDING", "Fingerprint kept; retry later", COLOR_YELLOW);
+    discardFingerprintSlot(nextId);
+    tftShowFullScreen("ENROLL FAILED", "Backend link failed; retry enrollment", COLOR_YELLOW);
     uiDelay(2000);
     return false;
   }
   tftShowStatus("Fingerprint Saved!", "Slot #" + String(nextId), COLOR_GREEN);
   uiDelay(1200);
   return runFaceRegistrationOnly(userId, userName, role, nextId);
-}
-
-bool runAutonomousHardwareEnrollment(const String &requestedRole = "user") {
-  wakeToActive("Hardware Enrollment");
-  tftShowFullScreen("NEW ENROLLMENT", "Fetching " + requestedRole + " slot...", COLOR_CYAN);
-  String userId = "";
-  String userName = "";
-  String role = requestedRole;
-  if (!getNextAvailableUser(userId, userName, role, requestedRole)) {
-    tftShowFullScreen("FETCH ERROR", "Could not load " + requestedRole, COLOR_RED);
-    uiDelay(2000);
-    return false;
-  }
-  tftShowFullScreen(role.equalsIgnoreCase("admin") ? "ENROLLING ADMIN" : "ENROLLING USER",
-                    userName + " (" + userId + ")", COLOR_YELLOW);
-  uiDelay(1200);
-  return runEnrollmentSequence(userId, userName, role);
-}
-
-void showAdminHardwareMenu(const String &adminName) {
-  wakeToActive("Admin Terminal Menu");
-  wifiFooterVisible = false;
-  uiSwitchScreen(UI_SCREEN_ADMIN);
-  uiBackdrop("ADMINISTRATOR", UI_MINT);
-  uiTextFit(adminName, 18, 78, &FreeSans9pt7b, UI_MUTED, tft.width() - 36);
-  uiAdminCard(90, "Register user", "Tap / under 0.6 s", UI_MINT);
-  uiAdminCard(150, "Register administrator", "Hold / 0.6 - 1.5 s", UI_AMBER);
-  uiAdminCard(210, "Unlock door", "Hold / over 1.5 s", UI_MINT);
-  tftShowStatus("Touch sensor to choose", "Timeout in 7 seconds", COLOR_YELLOW);
-  unsigned long startWait = millis();
-  bool actionTaken = false;
-  while (millis() - startWait < 7000 && !actionTaken) {
-    uint8_t r = finger.getImage();
-    if (r == FINGERPRINT_OK) {
-      unsigned long touchStart = millis();
-      while (finger.getImage() == FINGERPRINT_OK && (millis() - touchStart < 2500)) uiDelay(50);
-      unsigned long touchDuration = millis() - touchStart;
-      while (finger.getImage() != FINGERPRINT_NOFINGER) uiDelay(50);
-      actionTaken = true;
-      if (touchDuration >= 1500) {
-        tftShowFullScreen("ADMIN UNLOCK", adminName, COLOR_GREEN);
-        openDoor();
-      } else if (touchDuration >= 600) {
-        runAutonomousHardwareEnrollment("admin");
-      } else {
-        runAutonomousHardwareEnrollment("user");
-      }
-      break;
-    }
-    uiDelay(50);
-  }
-  if (!actionTaken) {
-    tftShowStatus("Menu timed out", "Returning to standby", COLOR_GRAY);
-    uiDelay(1000);
-  }
 }
 
 void acknowledgeCommand(const String &commandId, bool ok, const String &detail) {
@@ -3647,15 +3860,72 @@ void acknowledgeCommand(const String &commandId, bool ok, const String &detail) 
     Serial.printf("[COMMAND-ACK] Not confirmed; HTTP status: %d\n", status);
 }
 
+TaskHandle_t networkTask = nullptr;
+std::atomic<bool> commandPollOutstanding{false};
+std::atomic<bool> commandResponseReady{false};
+String pendingCommandResponse;
+
+void pollAdminCommandsInBackground() {
+  if (!bootComplete.load() || systemState != STATE_IDLE || backgroundBackendDeferred() ||
+      WiFi.status() != WL_CONNECTED || epochMs() == 0 || commandPollOutstanding.load()) return;
+  const uint32_t now = millis();
+  if (commandPollScheduled && now - lastCommandPoll < commandPollDelayMs) return;
+  lastCommandPoll = now; // owned only by the network worker
+  commandPollScheduled = true;
+  commandPollOutstanding.store(true);
+  const BackendReply reply = backendCall("/api/esp32/get-commands/" + String(ROOM_ID), "", false,
+                                         2500, 4000, 0, true);
+  if (reply.state != BACKEND_RESPONSE || reply.status != HTTP_CODE_OK || reply.body.length() == 0) {
+    if (reply.state != BACKEND_BUSY && reply.state != BACKEND_TIME_PENDING &&
+        reply.state != BACKEND_OFFLINE) {
+      commandPollFailures = min(static_cast<uint8_t>(4), static_cast<uint8_t>(commandPollFailures + 1));
+      commandPollDelayMs = HEARTBEAT_RETRY_MIN_MS << (commandPollFailures - 1);
+      if (commandPollDelayMs > HEARTBEAT_RETRY_MAX_MS) commandPollDelayMs = HEARTBEAT_RETRY_MAX_MS;
+      if (reply.retryAfterMs > commandPollDelayMs) commandPollDelayMs = reply.retryAfterMs;
+      Serial.printf("[COMMAND] Poll failed HTTP=%d; retry in %lu ms\n",
+                    reply.status, (unsigned long)commandPollDelayMs);
+    }
+    lastCommandPoll = millis();
+    commandPollOutstanding.store(false);
+    return;
+  }
+  lastCommandPoll = millis();
+  commandPollFailures = 0;
+  commandPollDelayMs = COMMAND_POLL_INTERVAL_MS;
+  pendingCommandResponse = reply.body;
+  commandResponseReady.store(true);
+}
+
+// Released only after the main loop finishes processing/acknowledging the response.
+class CommandResponseGuard {
+public:
+  ~CommandResponseGuard() { commandPollOutstanding.store(false); }
+};
+
+void backgroundNetworkWorker(void *) {
+  uint32_t lastDoorReport = 0;
+  for (;;) {
+    serviceCameraShutdown();
+    if (WiFi.status() == WL_CONNECTED) {
+      sendHeartbeat();
+      if (millis() - lastDoorReport >= 3000) { lastDoorReport = millis(); reportDoorClosedIfPending(); }
+      pollAdminCommandsInBackground();
+    } else {
+      resetHeartbeatSchedule(); // send when reconnected and clock is ready
+      commandPollScheduled = false;
+      commandPollFailures = 0;
+      commandPollDelayMs = COMMAND_POLL_INTERVAL_MS;
+    }
+    ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(100));
+  }
+}
 void checkForAdminCommands() {
-  if (systemState != STATE_IDLE) return;
-  monitorWiFi();
-  unsigned long now = millis();
-  if (now - lastCommandPoll < COMMAND_POLL_INTERVAL_MS) return;
-  lastCommandPoll = now;
-  if (WiFi.status() != WL_CONNECTED) return;
-  String response = httpGet("/api/esp32/get-commands/" + String(ROOM_ID));
-  if (response.length() == 0) return;
+  if (systemState != STATE_IDLE || WiFi.status() != WL_CONNECTED ||
+      !commandResponseReady.exchange(false)) return;
+  CommandResponseGuard commandGuard;
+  // Only the main loop reads/clears the String while outstanding is true.
+  String response = pendingCommandResponse;
+  pendingCommandResponse = "";
   DynamicJsonDocument doc(512);
   if (deserializeJson(doc, response) != DeserializationError::Ok) return;
   if (!(doc["hasCommand"] | false)) return;
@@ -3683,11 +3953,8 @@ void checkForAdminCommands() {
     wakeToActive("Sensor cleanup");
     bool ok = false;
     if (fingerprintReady && slot >= 1 && slot <= (int)finger.capacity) {
-      uint8_t delResult = finger.deleteModel(slot);
-      ok = (delResult == FINGERPRINT_OK);
-      Serial.printf("[FP-DELETE] Slot %d delete result: 0x%02X (%s)\n", slot, delResult,
-                    ok ? "freed" : "failed");
-      if (ok) clearCompletedEnrollment(slot);
+      ok = discardFingerprintSlot(slot);
+      Serial.printf("[FP-DELETE] Slot %d: %s\n", slot, ok ? "freed/verified" : "pending");
     } else {
       Serial.printf("[FP-DELETE] Invalid slot %d requested\n", slot);
     }
@@ -3724,64 +3991,144 @@ void checkForAdminCommands() {
   }
 }
 
-void runAccessFlow(int fingerId) {
-  if (WiFi.status() != WL_CONNECTED) {
-    tftShowFullScreen("WI-FI DISCONNECTED", "Fingerprint read locally", COLOR_YELLOW);
-    tftShowStatus("Server verification unavailable", "Reconnect Wi-Fi and try again", COLOR_YELLOW);
-    uiDelay(1500);
-    return;
+void showLookupFailure(UserLookupState result, int status) {
+  switch (result) {
+    case LOOKUP_NOT_FOUND:
+      tftShowFullScreen("USER NOT FOUND", "Fingerprint ID not linked", COLOR_RED); break;
+    case LOOKUP_OFFLINE:
+      tftShowFullScreen("WI-FI DISCONNECTED", "Scan again when online", COLOR_YELLOW); break;
+    case LOOKUP_TIME_PENDING:
+      tftShowFullScreen("TIME NOT READY", "Waiting for network time", COLOR_YELLOW); break;
+    case LOOKUP_AUTH_REJECTED:
+      tftShowFullScreen("SERVER AUTH ERROR", "Device request rejected", COLOR_RED); break;
+    case LOOKUP_SERVER_BUSY:
+    case LOOKUP_BUSY:
+      tftShowFullScreen("SERVER BUSY", "Please scan again", COLOR_YELLOW); break;
+    case LOOKUP_INVALID_REPLY:
+      tftShowFullScreen("SERVER RESPONSE ERROR", "Unable to identify account", COLOR_RED); break;
+    case LOOKUP_EXPIRED:
+      tftShowFullScreen("LOOKUP TIMEOUT", "Please scan again", COLOR_YELLOW); break;
+    default:
+      tftShowFullScreen("SERVER CONNECTION FAILED", "Please scan again", COLOR_YELLOW); break;
   }
+  Serial.printf("[LOOKUP] Stopped state=%d HTTP=%d uptime=%lu ms; no access\n",
+                (int)result, status, (unsigned long)millis());
+  uiDelay(1200);
+}
+
+bool lookupMatchedFinger(int fingerId, String &uid, String &name, String &role,
+                         bool &enrolled) {
+  const uint32_t began = millis();
+  uint8_t attempts = 0;
+  int status = 0;
+  UserLookupState result = LOOKUP_TRANSPORT_ERROR;
+  UserLookupState displayState = LOOKUP_FOUND;
+  for (;;) {
+    const uint32_t elapsed = millis() - began;
+    if (elapsed >= LOOKUP_WINDOW_MS) break;
+    if (WiFi.status() != WL_CONNECTED) result = LOOKUP_OFFLINE;
+    else {
+      ensureDeviceTimeSync();
+      if (epochMs() == 0) result = LOOKUP_TIME_PENDING;
+      else {
+        const uint32_t remaining = LOOKUP_WINDOW_MS - elapsed;
+        if (attempts >= LOOKUP_MAX_REQUESTS || remaining < 1000) break;
+        if (displayState != LOOKUP_TRANSPORT_ERROR) {
+          tftShowFullScreen("FINGER MATCHED", "Checking account...", COLOR_CYAN);
+          displayState = LOOKUP_TRANSPORT_ERROR;
+        }
+        // Timeouts shrink with the remaining budget. HTTP/DNS library operations
+        // are not a hard real-time deadline; discard results arriving after the window.
+        const int connectMs = min(3000, (int)(remaining / 3));
+        const int readMs = min(4000, (int)(remaining / 2));
+        const uint32_t lockMs = min(BACKEND_FOREGROUND_LOCK_MS, remaining / 6);
+        ++attempts;
+        result = lookupUserByFingerIdDetailed(fingerId, uid, name, role, enrolled,
+                                              connectMs, readMs, lockMs, status);
+        Serial.printf("[LOOKUP] Request %u state=%d HTTP=%d elapsed=%lu ms uptime=%lu ms\n",
+                      (unsigned)attempts, (int)result, status,
+                      (unsigned long)(millis() - began), (unsigned long)millis());
+        if (millis() - began >= LOOKUP_WINDOW_MS) {
+          // Never accept a late identification from an expired local fingerprint session.
+          if (result == LOOKUP_FOUND) result = LOOKUP_EXPIRED;
+          break;
+        }
+        if (result == LOOKUP_FOUND) return true;
+        if (result == LOOKUP_NOT_FOUND || result == LOOKUP_AUTH_REJECTED ||
+            result == LOOKUP_INVALID_REPLY || (result == LOOKUP_SERVER_BUSY && status == 429)) break;
+        if (attempts >= LOOKUP_MAX_REQUESTS) break;
+        uiDelay(LOOKUP_RETRY_PAUSE_MS);
+        continue;
+      }
+    }
+    // A short, bounded wait keeps the matched finger session while Wi-Fi/time recover.
+    if (displayState != result) {
+      if (result == LOOKUP_OFFLINE)
+        tftShowFullScreen("FINGER MATCHED", "Waiting for Wi-Fi", COLOR_YELLOW);
+      else tftShowFullScreen("FINGER MATCHED", "Synchronising time", COLOR_YELLOW);
+      displayState = result;
+    }
+    uiDelay(200);
+  }
+  showLookupFailure(result, status);
+  return false;
+}
+
+void runAccessFlow(int fingerId) {
+  ForegroundBackendSession foreground;
   String userId = "";
   String userName = "";
   String userRole = "user";
   bool faceEnrolled = false;
   tftShowFullScreen("FINGER MATCHED", "Checking account...", COLOR_CYAN);
-  if (!getUserByFingerId(fingerId, userId, userName, userRole, faceEnrolled)) {
-    tftShowFullScreen("USER NOT FOUND", "Fingerprint not linked", COLOR_RED);
-    scheduleCoolingFan(FAN_DEFER_MS);   // failure
-    uiDelay(1500);
-    return;
-  }
-  if (userRole.equalsIgnoreCase("admin")) {
-    unsigned long pressStart = millis();
-    bool isLongPress = false;
-    while (millis() - pressStart < 1800) {
-      if (finger.getImage() == FINGERPRINT_OK) {
-        if (millis() - pressStart > 1200) { isLongPress = true; break; }
-      } else break;
-      uiDelay(50);
-    }
-    if (isLongPress) {
-      while (finger.getImage() != FINGERPRINT_NOFINGER) uiDelay(50);
-      showAdminHardwareMenu(userName);
-      return;
-    }
-  }
+  if (!lookupMatchedFinger(fingerId, userId, userName, userRole, faceEnrolled)) return;
   tftShowFullScreen("IDENTIFIED", userName, COLOR_GREEN);
-  notifyFingerprintVerified(userId, fingerId);
   if (!faceEnrolled) {
+    foreground.release();
     tftShowFullScreen("ENROLL FACE", "Step 2: Register Face", COLOR_CYAN);
     uiDelay(1200);
     if (runFaceRegistrationOnly(userId, userName, userRole, fingerId)) {
-      openDoor();
-      tftShowFullScreen("WELCOME", userName, COLOR_GREEN);
-      uiDelay(700);
-    } else {
-      scheduleCoolingFan(FAN_DEFER_MS);   // failure
+      tftShowFullScreen("FACE REGISTERED", "Lift and scan finger again", COLOR_GREEN);
+      tftShowStatus("Face verification required", "No access granted yet", COLOR_CYAN);
+      uiDelay(1200);
     }
+    return; // registration is not an access grant
+  }
+  BackendReply sessionReply;
+  const String authId = notifyFingerprintVerified(userId, fingerId, sessionReply);
+  if (!authId.length()) {
+    if (sessionReply.state == BACKEND_OFFLINE)
+      tftShowFullScreen("WI-FI DISCONNECTED", "Scan again when online", COLOR_YELLOW);
+    else if (sessionReply.state == BACKEND_TIME_PENDING)
+      tftShowFullScreen("TIME NOT READY", "Scan again when time ready", COLOR_YELLOW);
+    else if (sessionReply.state == BACKEND_BUSY)
+      tftShowFullScreen("SERVER BUSY", "Scan again", COLOR_YELLOW);
+    else if (sessionReply.state != BACKEND_RESPONSE)
+      tftShowFullScreen("SERVER CONNECTION FAILED", "Session not confirmed", COLOR_YELLOW);
+    else
+      tftShowFullScreen("SERVER ERROR", "Fingerprint session not confirmed", COLOR_RED);
+    Serial.printf("[AUTH] Fingerprint session not confirmed state=%d HTTP=%d uptime=%lu ms\n",
+                  (int)sessionReply.state, sessionReply.status, (unsigned long)millis());
+    uiDelay(1200);
     return;
   }
-  tftShowStatus("Waking camera...", "", COLOR_CYAN);
-  if (!startCamera()) {
-    stopCamera(); // A failed wake can still leave the camera drawing power.
-    tftShowFullScreen("CAMERA ERROR", "Camera unavailable", COLOR_RED);
-    scheduleCoolingFan(FAN_DEFER_MS);   // failure
-    uiDelay(1500);
-    return;
+  bool faceVerified = false;
+  {
+    FaceFingerprintPause pause;
+    tftShowStatus("Waking camera...", "", COLOR_CYAN);
+    if (!startCamera()) {
+      stopCamera();
+      clearPendingFaceAuth(authId);
+      tftShowFullScreen("CAMERA ERROR", "Camera unavailable", COLOR_RED);
+      uiDelay(700);
+      return;
+    }
+    prepareCameraScreen("FACE VERIFICATION", userName);
+    // Camera is ready; background traffic may use gaps between face HTTP uploads.
+    foreground.release();
+    faceVerified = runLiveFaceSession(FACE_REQUEST_VERIFY, userId, String(ROOM_ID), authId);
+    stopCamera();
   }
-  prepareCameraScreen("FACE VERIFICATION", userName);
-  const bool faceVerified = runLiveFaceSession(FACE_REQUEST_VERIFY, userId, String(ROOM_ID));
-  stopCamera();
   if (faceVerified) {
     tftShowFullScreen("VERIFIED", userName, COLOR_GREEN);
     openDoor();
@@ -3789,78 +4136,121 @@ void runAccessFlow(int fingerId) {
     uiDelay(700);
     return;
   }
+  clearPendingFaceAuth(authId);
   tftShowFullScreen("ACCESS DENIED", "Face not matched", COLOR_RED);
-  scheduleCoolingFan(FAN_DEFER_MS);   // failure
-  uiDelay(1800);
+  uiDelay(700);
 }
 
 bool processFingerprintIfPresent() {
-  if (systemState != STATE_IDLE || !fingerprintReady) return false;
+  if (systemState != STATE_IDLE || !fingerprintReady || fingerprintPausedForFace) return false;
   uint8_t result = finger.getImage();
   if (result == FINGERPRINT_PACKETRECIEVEERR) {
-    fingerprintLedMode = 0;
+    fingerprintLedOnConfirmed = false;
     if (++fingerprintCommErrors >= 3) {
       fingerprintReady = false;
       fingerprintCommErrors = 0;
-      lastFingerprintRetry = millis();
+      lastFingerprintRetry = millis(); fingerprintRecoveryBackoff = false;
       Serial.println("[FP] Three UART errors; restarting reader in background");
       uiIdleScreen();
     }
   } else {
     fingerprintCommErrors = 0;
   }
-  if (result != FINGERPRINT_OK) return false;
-  Serial.println("Finger detected");
-  uiBeginWorkflow(false);
-  wakeToActive("Finger detected");
-  tftShowStatus("Reading fingerprint...", "Hold finger steady", COLOR_CYAN);
-  int tzResult = -1;
-  for (int attempt = 1; attempt <= 3; attempt++) {
-    uiDelay(100);
-    int imgStatus = finger.getImage();
-    if (imgStatus == FINGERPRINT_OK) {
-      tzResult = finger.image2Tz(1);
-      if (tzResult == FINGERPRINT_OK) break;
-      Serial.printf("image2Tz attempt %d failed: %s (0x%02X)\n", attempt,
-                    getFingerprintErrorString(tzResult).c_str(), tzResult);
+  if (result == FINGERPRINT_NOFINGER) { fingerMustLift = false; return false; }
+  if (result != FINGERPRINT_OK || fingerMustLift) return false;
+  const uint32_t detectedAt = millis();
+  Serial.printf("[FP] Finger detected uptime=%lu ms\n", (unsigned long)detectedAt);
+  systemState = STATE_ACTIVE;
+  int fingerId = 0;
+  int confidence = 0;
+  int lastSensorCode = FINGERPRINT_OK;
+  uint8_t uartErrors = 0;
+  enum ScanOutcome { SCAN_CAPTURE_FAILED, SCAN_NO_MATCH, SCAN_LOW_SCORE, SCAN_SLOT_BLOCKED, SCAN_TIMED_OUT, SCAN_MATCHED };
+  ScanOutcome outcome = SCAN_CAPTURE_FAILED;
+  for (uint8_t attempt = 1; attempt <= FP_SEARCH_MAX_ATTEMPTS; ++attempt) {
+    if (attempt > 1) {
+      if (millis() - detectedAt >= FP_SEARCH_WINDOW_MS) break;
+      uiDelay(75);
+      const int imageStatus = finger.getImage();
+      if (imageStatus == FINGERPRINT_NOFINGER) break; // do not treat a lifted finger as a mismatch
+      if (imageStatus != FINGERPRINT_OK) {
+        lastSensorCode = imageStatus;
+        if (imageStatus == FINGERPRINT_PACKETRECIEVEERR) ++uartErrors;
+        Serial.printf("[FP] Fresh image attempt=%u code=0x%02X elapsed=%lu ms\n",
+                      (unsigned)attempt, imageStatus, (unsigned long)(millis() - detectedAt));
+        continue;
+      }
+    }
+    // First image is already acquired; convert/search before expensive TFT changes.
+    const int conversion = finger.image2Tz(1);
+    int search = FINGERPRINT_OK;
+    if (conversion == FINGERPRINT_OK) search = finger.fingerSearch();
+    lastSensorCode = conversion != FINGERPRINT_OK ? conversion : search;
+    if (attempt == 1) {
+      uiBeginWorkflow(false);
+      wakeToActive("Finger detected");
+    }
+    Serial.printf("[FP] Attempt=%u convert=0x%02X search=0x%02X elapsed=%lu ms uptime=%lu ms\n",
+                  (unsigned)attempt, conversion, search, (unsigned long)(millis() - detectedAt),
+                  (unsigned long)millis());
+    if (lastSensorCode == FINGERPRINT_PACKETRECIEVEERR) ++uartErrors;
+    if (millis() - detectedAt >= FP_SEARCH_WINDOW_MS) { outcome = SCAN_TIMED_OUT; break; }
+    if (conversion != FINGERPRINT_OK) outcome = SCAN_CAPTURE_FAILED;
+    else if (search != FINGERPRINT_OK) {
+      outcome = (search == FINGERPRINT_NOTFOUND || search == FINGERPRINT_NOMATCH) ?
+                SCAN_NO_MATCH : SCAN_CAPTURE_FAILED;
+    } else {
+      // Only read ID/score after an acknowledged successful search.
+      const int id = finger.fingerID;
+      const int score = finger.confidence;
+      Serial.printf("Fingerprint ID=%d Confidence=%d attempt=%u\n", id, score, (unsigned)attempt);
+      if (id < 1 || id > finger.capacity || slotCleanupMarked(id)) {
+        outcome = SCAN_SLOT_BLOCKED;
+        break;
+      }
+      if (score >= 40) {
+        fingerId = id; confidence = score;
+        outcome = SCAN_MATCHED;
+        break;
+      }
+      outcome = SCAN_LOW_SCORE;
+    }
+    if (attempt < FP_SEARCH_MAX_ATTEMPTS && millis() - detectedAt < FP_SEARCH_WINDOW_MS)
+      tftShowStatus("Retrying fingerprint", "Keep finger on sensor", COLOR_YELLOW);
+  }
+
+  if (uartErrors) {
+    fingerprintLedOnConfirmed = false;
+    if (uartErrors >= 3) {
+      fingerprintReady = false;
+      fingerprintCommErrors = 0;
+      lastFingerprintRetry = millis();
+      fingerprintRecoveryBackoff = false;
+      Serial.println("[FP] Repeated capture transport errors; reader recovery scheduled");
     }
   }
-  if (tzResult != FINGERPRINT_OK) {
-    String errDesc = getFingerprintErrorString(tzResult);
-    Serial.printf("Fingerprint capture failed: %s (0x%02X)\n", errDesc.c_str(), tzResult);
-    tftShowFullScreen("SCAN ERROR",
-                      errDesc.length() > 0 ? errDesc : "Press firmly", COLOR_YELLOW);
-    scheduleCoolingFan(FAN_DEFER_MS);   // failure
-    while (finger.getImage() != FINGERPRINT_NOFINGER) uiDelay(75);
-    uiDelay(1000);
+  if (outcome != SCAN_MATCHED) {
+    if (outcome == SCAN_SLOT_BLOCKED)
+      tftShowFullScreen("ENROLL FAILED", "Sensor slot unavailable", COLOR_RED);
+    else if (outcome == SCAN_NO_MATCH)
+      tftShowFullScreen("NO MATCH", "Fingerprint not matched", COLOR_RED);
+    else if (outcome == SCAN_LOW_SCORE)
+      tftShowFullScreen("LOW CONFIDENCE", "Press firmly", COLOR_YELLOW);
+    else if (outcome == SCAN_TIMED_OUT)
+      tftShowFullScreen("SCAN TIMEOUT", "Lift and retry", COLOR_YELLOW);
+    else
+      tftShowFullScreen("SCAN ERROR", getFingerprintErrorString(lastSensorCode), COLOR_YELLOW);
+    fingerMustLift = true;
+    uiDelay(350);
     enterIdleMode();
     return true;
   }
-  int searchResult = finger.fingerSearch();
-  if (searchResult != FINGERPRINT_OK) {
-    Serial.printf("fingerSearch failed: %s (0x%02X)\n",
-                  getFingerprintErrorString(searchResult).c_str(), searchResult);
-    tftShowFullScreen("NO MATCH", "Not registered", COLOR_RED);
-    scheduleCoolingFan(FAN_DEFER_MS);   // failure
-    while (finger.getImage() != FINGERPRINT_NOFINGER) uiDelay(75);
-    uiDelay(1500);
-    enterIdleMode();
-    return true;
-  }
-  int fingerId = finger.fingerID;
-  int confidence = finger.confidence;
-  Serial.printf("Fingerprint ID=%d Confidence=%d\n", fingerId, confidence);
-  if (confidence < 40) {
-    tftShowFullScreen("LOW CONFIDENCE", "Press firmly", COLOR_YELLOW);
-    scheduleCoolingFan(FAN_DEFER_MS);   // failure
-    while (finger.getImage() != FINGERPRINT_NOFINGER) uiDelay(75);
-    uiDelay(1000);
-    enterIdleMode();
-    return true;
-  }
+  Serial.printf("[FP] Accepted local match ID=%d confidence=%d elapsed=%lu ms\n",
+                fingerId, confidence, (unsigned long)(millis() - detectedAt));
   uiPrintComplete = true;
   uiDrawWorkflowBar();
   runAccessFlow(fingerId);
+  fingerMustLift = true;
   enterIdleMode();
   return true;
 }
@@ -3895,6 +4285,10 @@ void setup() {
   Serial.begin(115200);
   uiDelay(600);
   Serial.println("\n\n=== LabSync boot sequence starting ===");
+  Serial.printf("[BOOT] Reset reason=%d\n", (int)esp_reset_reason());
+  if (getCpuFrequencyMhz() != FIXED_CPU_MHZ && !setCpuFrequencyMhz(FIXED_CPU_MHZ))
+    Serial.println("[POWER] Fixed CPU request failed; retaining actual boot frequency");
+  Serial.printf("[POWER] Actual CPU=%u MHz before Wi-Fi start\n", getCpuFrequencyMhz());
 
   // ---------------------------------------------------------
   // STAGE 3 — NVS server URL
@@ -3915,13 +4309,11 @@ void setup() {
   uiDelay(200);
 
   // ---------------------------------------------------------
-  // STAGE 4 — Coordinated fan worker
+  // STAGE 4 — Independent fan worker
   // ---------------------------------------------------------
-  Serial.println("[BOOT 4/14] Coordinated fan worker");
-  if (!initCoolingFan()) {
-    Serial.println("FATAL: cooling fan init failed");
-    while (true) uiDelay(1000);
-  }
+  Serial.println("[BOOT 4/14] Independent fan worker");
+  if (!initCoolingFan())
+    Serial.println("[FAULT] Cooling fan unavailable; access terminal continues");
   uiDelay(300);
 
   // ---------------------------------------------------------
@@ -3951,9 +4343,31 @@ void setup() {
   Serial.print("Connecting to: ");
   Serial.println(WIFI_SSID);
   WiFi.mode(WIFI_STA);
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t info) {
+    const uint32_t now = millis();
+    const unsigned reason = (unsigned)info.wifi_sta_disconnected.reason;
+    const uint32_t previous = wifiLastDisconnectAt.exchange(now);
+    if (!wifiOutageActive.exchange(true)) {
+      wifiOutageStartedAt.store(now);
+      wifiOutageCount.fetch_add(1);
+    }
+    Serial.printf("[WIFI] Disconnected reason=%u uptime=%lu ms since-event=%lu ms outage=%lu\n",
+                  reason, (unsigned long)now, (unsigned long)(previous ? now - previous : 0),
+                  (unsigned long)wifiOutageCount.load());
+  }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
+  WiFi.onEvent([](WiFiEvent_t, WiFiEventInfo_t) {
+    const uint32_t now = millis();
+    if (wifiOutageActive.exchange(false))
+      Serial.printf("[WIFI] Recovered uptime=%lu ms outage-duration=%lu ms\n",
+                    (unsigned long)now, (unsigned long)(now - wifiOutageStartedAt.load()));
+    else Serial.printf("[WIFI] Got IP uptime=%lu ms\n", (unsigned long)now);
+  }, ARDUINO_EVENT_WIFI_STA_GOT_IP);
   WiFi.setAutoReconnect(true);
+  if (DISABLE_WIFI_MODEM_SLEEP_FOR_TEST) {
+    WiFi.setSleep(false);
+    Serial.println("[WIFI] Modem sleep disable requested for A/B test");
+  } else Serial.println("[WIFI] Modem sleep policy unchanged");
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  lastRetryTime = millis();
   wifiMonitorStarted = true;
   uiDelay(600);  // let radio peak settle before next stage
 
@@ -4022,8 +4436,16 @@ void setup() {
   }
   uiDelay(200);
 
+  backendHttpMutex = xSemaphoreCreateMutex();
+  if (!backendHttpMutex) Serial.println("[FAULT] Backend mutex allocation failed; cloud access disabled");
+  cameraLifecycleMutex = xSemaphoreCreateMutex();
+  if (cameraLifecycleMutex &&
+      xTaskCreate(backgroundNetworkWorker, "backendPoll", 12288, nullptr, 1, &networkTask) == pdPASS)
+    cameraShutdownTask = networkTask;
+  else Serial.println("[FAULT] Network/standby worker unavailable; local controls remain active; face access disabled");
   uiInitStandbyPower();
   Serial.println("=== Boot complete ===");
+  bootComplete.store(true);
   enterIdleMode();
 }
 
@@ -4045,17 +4467,13 @@ void loop() {
   }
 
   retryFingerprintIfNeeded();
-  if (!faceRequestBusy.load()) retryCameraStandbyIfNeeded();
   processCameraUdpAnnouncement(0);
 
   if (systemState == STATE_IDLE) {
     if (processFingerprintIfPresent()) { uiDelay(1); return; }
-    sendHeartbeat();
+    retryPendingFingerprintCleanup();
     checkForAdminCommands();
-    reportDoorClosedIfPending();
     processFingerprintIfPresent();
-  } else {
-    reportDoorClosedIfPending();
   }
 
   uiDelay(systemState == STATE_IDLE ? UI_IDLE_LOOP_YIELD_MS : 1);
